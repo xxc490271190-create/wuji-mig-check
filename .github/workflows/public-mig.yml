@@ -353,6 +353,42 @@ jobs:
                       print('Verified original functions and relocation totals',mode,check)
                       tests.append(check)
                   info['passed']=len(tests)==6 and all(tests)
+                  if not info['passed']:return info
+                  repo,rev,_,_=DEPS['spi']
+                  raw=fetch('https://codeload.github.com/'+repo+'/zip/'+rev,1<<20)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      need(z.comment==rev.encode() and len(z.infolist())<100,'SPI revision')
+                      body=z.read('QcomGeniSpi-'+rev+'/GeniSpi.c')
+                  need(sha(body)=='e2e2ced0d1788ba0c07c0d4b11585c5aa10c9cada069c136d52e34f02e9aaffb','SPI source')
+                  src=base/'spi/GeniSpi.c';put(src,body);dev=base/'GeniSpi.o'
+                  cmd=tools+['clang','-target','arm64e-apple-ios27.0','-std=gnu11','-mkernel','-ffreestanding','-Oz','-mgeneral-regs-only','-fno-stack-protector','-Werror=implicit-function-declaration','-Werror=incompatible-sysroot']
+                  q=subprocess.run(cmd+[a for a in flags if a!='-fsized-deallocation']+['-c',str(src),'-o',str(dev)],cwd=base,capture_output=True,timeout=50)
+                  print('GeniSpi compile',q.returncode,q.stderr.decode('utf8','replace')[-600:] if q.returncode else '')
+                  sp=dict(compiled=q.returncode==0,source=sha(body),warnings=q.stderr.count(b'warning: '),passed=False)
+                  info['spi']=sp
+                  if q.returncode:return info
+                  sd,su=inventory(dev);sp.update(object_sha256=sha(dev.read_bytes()),defined=sorted(sd),needed=sorted(su))
+                  keys={sha(('_geni_spi_'+n).encode()) for n in ['transfer','setup','init','set_clock']}
+                  prior=info['direct'];defs=set(prior['defined']);refs=set(prior['needed'])
+                  need(sd==keys|{sha(b'_geni_spi_read_info')} and not sd&defs and not su and sd&refs==keys,'SPI inventory')
+                  sp['consumer']=trace(base/'wuji_input_hw.o',keys)
+                  need(len(sp['consumer'])==4 and {r['key'] for r in sp['consumer']}==keys and all(r['refs']>0 and r['flags']==0 and r['tag']==1 for r in sp['consumer']),'SPI imports')
+                  uses=lambda rows:{r['key']:r['refs'] for r in rows}
+                  checks=[]
+                  for mode,parts in [('direct',files+[obj,dev]),('staged',[base/'staged.o',dev])]:
+                      path=base/('spi_'+mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(path)]+[str(f) for f in parts],cwd=base,capture_output=True,timeout=70)
+                      print('SPI link',mode,q.returncode)
+                      if q.returncode:return info
+                      b=path.read_bytes();m,c,s,t=struct.unpack_from('<4I',b)
+                      need((m,c,s,t)==(0xfeedfacf,0x100000c,0xc0000002,1),'SPI target')
+                      ds,us=inventory(path);found=trace(path,keys,True);irq=trace(path,drivers,True);real=trace(path,{gpu})
+                      sp[mode]=dict(output_sha256=sha(b),size=len(b),subtype=s,implementation=found,irq=irq,gpu=real,defined=sorted(ds),needed=sorted(us))
+                      check=(ds==defs|sd and us==refs-keys and len(found)==4 and uses(found)==uses(sp['consumer'])
+                             and all(r['tag']==15 and r['section']>0 and not r['flags']&0xc0 for r in found)
+                             and strong(irq) and counts(irq)==counts(before) and records(real,{gpu:{path.stem}},False) and real[0]['refs']==info['gpu'][0]['refs'])
+                      checks.append(check);print('SPI inventory',mode,len(ds),len(us),check)
+                  sp['passed']=len(checks)==2 and all(checks) and sp['direct']['output_sha256']==sp['staged']['output_sha256']
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -481,9 +517,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider']['passed'] and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('4 headers, 7 C++ and 24 C objects; two ArmCpu relocatable links only, no kernel link or hardware test.')
+          print('4 headers, 7 C++ and 25 C objects; verified ArmCpu and GeniSpi relocatable links only, no kernel link or hardware test.')
           PY
