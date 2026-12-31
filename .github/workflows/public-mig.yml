@@ -255,10 +255,49 @@ jobs:
                   off+=size
               exports,imports=inventory(result)
               print('object inventory:',len(defined),len(needed-defined),len(exports),len(imports),platforms,relocations)
-              ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and imports==needed-defined)
+              missing=needed-defined-imports
+              extra=imports-(needed-defined)
+              def trace(path,subset):
+                  data=path.read_bytes();count,total=struct.unpack_from('<II',data,16)
+                  pos=32;tables=[];refs={}
+                  for _ in range(count):
+                      kind,length=struct.unpack_from('<II',data,pos)
+                      need(8<=length and pos+length<=32+total<=len(data),'input commands')
+                      if kind==2:tables.append(struct.unpack_from('<4I',data,pos+8))
+                      if kind==0x19:
+                          sections=struct.unpack_from('<I',data,pos+64)[0]
+                          need(72+80*sections<=length,'section layout')
+                          for i in range(sections):
+                              section=pos+72+i*80
+                              start,number=struct.unpack_from('<II',data,section+56)
+                              need(start+number*8<=len(data),'relocation span')
+                              for j in range(number):
+                                  tag=struct.unpack_from('<I',data,start+8*j+4)[0]
+                                  if tag&(1<<27):
+                                      index=tag&0xffffff
+                                      refs[index]=refs.get(index,0)+1
+                      pos+=length
+                  need(len(tables)==1 and pos==32+total,'symbol commands')
+                  start,num,strings,size=tables[0]
+                  need(start+16*num<=len(data) and strings+size<=len(data) and all(i<num for i in refs),'nlist span')
+                  seen=[]
+                  for i in range(num):
+                      v,tag,sec,desc,value=struct.unpack_from('<IBBHQ',data,start+16*i)
+                      if tag&0xe0 or not tag&1 or tag&14:continue
+                      need(v<size,'nlist string')
+                      symbol=data[strings+v:data.index(0,strings+v,strings+size)]
+                      if sha(symbol) in subset:
+                          seen.append(dict(unit=path.stem,key=sha(symbol),refs=refs.get(i,0),flags=desc,tag=tag,value=value,section=sec))
+                          print('input-only symbol',path.stem,symbol.decode('ascii','replace')[:100],refs.get(i,0),desc,tag,value)
+                  return seen
+              observed=[r for f in files for r in trace(f,missing)]
+              print('link differences',len(missing),len(extra),len(defined-exports),len(exports-defined))
+              unused={k for k in missing if any(r['key']==k for r in observed) and all(r['refs']==0 and r['value']==0 and r['tag']==1 and r['section']==0 and r['flags'] in (0,1) for r in observed if r['key']==k)}
+              ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and not extra and missing==unused)
               return dict(units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
                           platforms=platforms,relocations=relocations,defined=sorted(exports),needed=sorted(imports),
-                          input_definitions=len(defined),input_external=len(needed-defined),consistent=ok,kernel_linked=False)
+                          input_definitions=len(defined),input_external=len(needed-defined),consistent=ok,kernel_linked=False,
+                          removed=sorted(missing),added=sorted(extra),observations=observed,zero_reference_only=sorted(unused))
 
           def header_preflight(data,base,mig,sdk):
               out=mig.parent/'iig-public'
