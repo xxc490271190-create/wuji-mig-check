@@ -159,6 +159,7 @@ jobs:
               print('macOS touch profile',unit,actually)
               return args+cmd[cmd.index('-c'):]
           formats={}
+          ufs_options=[]
           def board_compile(base,cxx,flags):
               board_inputs(base)
               sdk=Path(subprocess.check_output(['/usr/bin/xcrun','--sdk','iphoneos','--show-sdk-path'],text=True,timeout=25).strip())
@@ -170,6 +171,7 @@ jobs:
                   storage=['-include',str(base/'target.h')] if u=='wuji_ufs_block' else []
                   cmd=[a for a in cxx if a!='-fsyntax-only']+flags+extra+storage+['-c',str(src),'-o',str(obj)]
                   if u=='wuji_input_hw':cmd=mac_touch(cmd,u)
+                  if u=='wuji_ufs_block':ufs_options.extend(cmd[:cmd.index('-c')])
                   q=subprocess.run(cmd,cwd=base,capture_output=True,timeout=45)
                   errors=[s.replace(str(base)+'/','')[:240] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2]
                   ok=q.returncode==0
@@ -611,6 +613,63 @@ jobs:
                   print('Public reference, string, time and service declarations',q.returncode,errors(q))
                   late['inspection']=dict(original=rawsec,explicit=latesec,additional_public_names=names,other_initializers=ins,api_types=q.returncode==0,
                       passed=q.returncode==0 and rawsec['__TEXT,__text']==latesec['__TEXT,__text'] and sum(row[2] for rows in ins.values() for row in rows)==16)
+                  if not late['inspection']['passed']:return info
+                  storage=dict(passed=False,executed=False)
+                  late['storage']=storage
+                  with zipfile.ZipFile(io.BytesIO(buf_board)) as z:
+                      body=z.read(z.namelist()[0]+'scripts/wuji_ram_block_support.cpp')
+                  need(sha(body)=='160bcada5a61f29cbf41ddff2932b50eb60a4ea688f04d19f2ca2e26ca2dbe70','storage support')
+                  rsrc=base/'board/wuji_ram_block_support.cpp';put(rsrc,body)
+                  robj=base/'ram_support.o'
+                  common=tools+['clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-Oz','-mgeneral-regs-only','-Werror=incompatible-sysroot']
+                  q=subprocess.run(common+flags+['-c',str(rsrc),'-o',str(robj)],cwd=base,capture_output=True,timeout=60)
+                  storage.update(source=sha(body),compiled=q.returncode==0,errors=errors(q),warnings=q.stderr.count(b'warning: '))
+                  print('Public storage support compile',q.returncode,errors(q))
+                  if q.returncode:return info
+                  rd,ru=inventory(robj);old=base/'wuji_ufs_block.o';new=base/'ufs_explicit.o'
+                  old_d,old_u=inventory(old)
+                  ctor='__GLOBAL__sub_I_wuji_ufs_block.cpp';ck=sha(ctor.encode())
+                  uf=sha(b'_wuji_ufs_block_init');create=sha(b'_wuji_ufs_block_create_devices')
+                  todo={sha(b'__GLOBAL__sub_I_IOBlockStorageDevice.cpp'),sha(b'__GLOBAL__sub_I_NativeRamBlock.cpp')}
+                  storage.update(object_sha256=sha(robj.read_bytes()),defined=sorted(rd),needed=sorted(ru),original=spans(old),consumer=trace(robj,{ck,create}|todo),ufs_caller=trace(old,{uf}))
+                  if not (todo|{ck,create}<=ru and uf in rd and uf in old_u and create in old_d and ck not in old_d):return info
+                  q=subprocess.run(ufs_options+['-S',str(base/'board/wuji_ufs_block.cpp'),'-o','-'],cwd=base,capture_output=True,timeout=60)
+                  if q.returncode:print('Storage codegen failed',errors(q));return info
+                  asm=q.stdout.decode().splitlines(True)
+                  sections=[i for i,l in enumerate(asm) if l.strip().startswith('.section') and '__mod_init_func' in l]
+                  labels=[i for i,l in enumerate(asm) if l.strip().startswith(ctor+':')]
+                  if len(sections)!=1 or len(labels)!=1:return info
+                  start=sections[0];end=next((i for i in range(start+1,len(asm)) if asm[i].strip().startswith(('.section','.subsections_via_symbols','.no_dead_strip','.build_version','.linker_option','.zerofill','.globl','.private_extern','.text'))),len(asm))
+                  items=[(i,asm[i].strip().split('//')[0].strip()) for i in range(start+1,end) if asm[i].strip()]
+                  regs=[i for i,l in items if l.startswith(('.quad','.8byte')) and ctor in l]
+                  if len(regs)!=1 or any(i not in regs and not l.startswith(('.p2align','.align')) and not l.endswith(':') and l for i,l in items):return info
+                  asm[labels[0]]='.globl '+ctor+'\n'+asm[labels[0]]
+                  del asm[start:end]
+                  q=subprocess.run(tools+['clang','-target','arm64e-apple-ios27.0','-mkernel','-c','-x','assembler','-','-o',str(new)],input=''.join(asm).encode(),capture_output=True,cwd=base,timeout=50)
+                  print('Explicit storage C++ registration',q.returncode,errors(q))
+                  if q.returncode:return info
+                  nd,nu=inventory(new)
+                  storage.update(explicit=spans(new),target=target_profile(new),remaining_slots=initializers(new),explicit_object=sha(new.read_bytes()))
+                  stable_storage=nd==old_d|{ck} and nu==old_u and not storage['remaining_slots'] and storage['original']['__TEXT,__text']==storage['explicit']['__TEXT,__text']
+                  print('Storage code bytes and public interface invariant',stable_storage)
+                  if not stable_storage:return info
+                  previous=late['direct'];dd=set(previous['defined']);uu=set(previous['needed'])
+                  need(not (rd&dd) and (uu&rd)=={uf},'support collision')
+                  plan=[new if f==old else f for f in files]+[obj,dev,lateobj]
+                  intermediate=base/'storage_33.o'
+                  q=subprocess.run(args[:args.index('-o')+1]+[str(intermediate)]+list(map(str,plan)),cwd=base,capture_output=True,timeout=80)
+                  if q.returncode:return info
+                  checks=[]
+                  for mode,parts in [('direct',plan+[robj]),('staged',[intermediate,robj])]:
+                      path=base/('storage_'+mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(path)]+list(map(str,parts)),cwd=base,capture_output=True,timeout=80)
+                      if q.returncode:print('Storage link failed',mode,errors(q));return info
+                      ds,us=inventory(path);bindings=trace(path,{ck,uf,create},True);slots=initializers(path);external=trace(path,todo)
+                      storage[mode]=dict(defined=sorted(ds),needed=sorted(us),size=path.stat().st_size,sha256=sha(path.read_bytes()),slots=slots,bindings=bindings,pending=external)
+                      good=(ds==dd|rd|{ck} and us==(uu|ru)-ds and todo<=us and len(bindings)==3 and {v['key'] for v in bindings}=={ck,uf,create} and all(v['refs']>0 and v['tag']==15 for v in bindings) and slots==ins['ArmCpu'])
+                      print('Storage link',mode,len(ds),len(us),len(bindings),len(external),good);checks.append(good)
+                  storage['passed']=all(checks) and storage['direct']['sha256']==storage['staged']['sha256']
+                  print('Public storage linkage only; two external initializers remain',storage['passed'])
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -743,9 +802,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('inspection',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('inspection',{}).get('passed') and d['partial']['provider']['hid']['late'].get('storage',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('macOS 62-byte touch report profile, 4 headers, 8 C++ and 25 C objects; 12 HID API names and explicit initializer linked; no target execution, no kernel link or hardware test.')
+          print('macOS 62-byte touch report profile, 4 headers, 9 C++ and 25 C objects; explicit HID and UFS initialization linked, two storage dependencies remain; no target execution, no kernel link or hardware test.')
           PY
