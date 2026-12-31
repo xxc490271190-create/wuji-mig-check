@@ -257,7 +257,7 @@ jobs:
               print('object inventory:',len(defined),len(needed-defined),len(exports),len(imports),platforms,relocations)
               missing=needed-defined-imports
               extra=imports-(needed-defined)
-              def trace(path,subset):
+              def trace(path,subset,definitions=False):
                   data=path.read_bytes();count,total=struct.unpack_from('<II',data,16)
                   pos=32;tables=[];refs={}
                   for _ in range(count):
@@ -283,7 +283,7 @@ jobs:
                   seen=[]
                   for i in range(num):
                       v,tag,sec,desc,value=struct.unpack_from('<IBBHQ',data,start+16*i)
-                      if tag&0xe0 or not tag&1 or tag&14:continue
+                      if tag&0xe0 or not tag&1 or bool(tag&14)!=definitions:continue
                       need(v<size,'nlist string')
                       symbol=data[strings+v:data.index(0,strings+v,strings+size)]
                       if sha(symbol) in subset:
@@ -307,7 +307,43 @@ jobs:
               print('matched driver relocations',counts(before),counts(after),stable)
               ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and not extra
                   and missing==unused==labels.keys() and records(observed,labels,True) and stable)
-              return dict(units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
+              def provider_check():
+                  rev='3c8744fc103254033712706f8c45d31d4e386a72'
+                  raw=fetch('https://codeload.github.com/UniXNU/ArmCpu/zip/'+rev,1<<20)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      need(z.comment==rev.encode() and len(z.infolist())<100,'ArmCpu revision')
+                      source={n:z.read('ArmCpu-'+rev+'/'+n) for n in ['ArmCpu.cpp','ArmCpuPsciIdle.h','ArmCpuSleep.h']}
+                  need(tree_id(source)=='ec2ec0a01ab156bb86dc366ede6f5f1aef39c3b90b6dafd54fd6fd1a876cf0bb','ArmCpu sources')
+                  for name,body in source.items():put(base/name,body)
+                  obj=base/'ArmCpu.o'
+                  cmd=tools+['clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-Oz','-mgeneral-regs-only','-Werror=incompatible-sysroot']
+                  q=subprocess.run(cmd+flags+['-c',str(base/'ArmCpu.cpp'),'-o',str(obj)],cwd=base,capture_output=True,timeout=70)
+                  print('ArmCpu compile',q.returncode,q.stderr.decode('utf8','replace').replace(str(base)+'/','')[-1200:] if q.returncode else '')
+                  info=dict(revision=rev,sources=tree_id(source),compiled=q.returncode==0,warnings=q.stderr.count(b'warning: '),passed=False)
+                  if q.returncode:return info
+                  pd,pu=inventory(obj)
+                  info.update(object_sha256=sha(obj.read_bytes()),defined=sorted(pd),needed=sorted(pu))
+                  def strong(rows):
+                      return len(rows)==2 and {r['key'] for r in rows}==set(drivers) and all(r['tag']==15 and r['section']>0 and not r['flags']&0xc0 for r in rows)
+                  info['implementation']=trace(obj,drivers,True)
+                  need(strong(info['implementation']) and not pd&exports,'provider definition conflict')
+                  expected_imports=(imports|pu)-pd
+                  for mode,parts in [('direct',files+[obj]),('staged',[result,obj])]:
+                      path=base/(mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(path)]+[str(f) for f in parts],cwd=base,capture_output=True,timeout=70)
+                      print('ArmCpu link',mode,q.returncode,q.stderr.decode('utf8','replace').replace(str(base)+'/','')[-800:])
+                      if q.returncode:return info
+                      b=path.read_bytes();m,c,s,t=struct.unpack_from('<4I',b)
+                      need((m,c,s&255,t)==(0xfeedfacf,0x100000c,2,1),'provider target')
+                      ds,us=inventory(path);found=trace(path,drivers,True)
+                      lost=expected_imports-us;added=us-expected_imports
+                      print('ArmCpu inventory',mode,len(ds),len(us),len(lost),len(added),strong(found))
+                      info[mode]=dict(output_sha256=sha(b),size=len(b),subtype=s,implementation=found,defined=sorted(ds),needed=sorted(us),removed=sorted(lost),added=sorted(added))
+                      if ds!=exports|pd or us!=expected_imports or not strong(found) or set(drivers)&us:return info
+                  info['passed']=True
+                  return info
+              provider=provider_check()
+              return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
                           platforms=platforms,relocations=relocations,defined=sorted(exports),needed=sorted(imports),
                           input_definitions=len(defined),input_external=len(needed-defined),consistent=ok,kernel_linked=False,
                           removed=sorted(missing),added=sorted(extra),observations=observed,zero_reference_only=sorted(unused),
@@ -433,9 +469,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider']['passed'] and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('4 headers, 6 C++ and 24 C objects; relocatable link only, no kernel link or hardware test.')
+          print('4 headers, 7 C++ and 24 C objects; two ArmCpu relocatable links only, no kernel link or hardware test.')
           PY
