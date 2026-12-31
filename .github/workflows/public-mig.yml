@@ -108,7 +108,7 @@ jobs:
               generated={}
               for p in sorted((root/'iokit/DriverKit').glob('*.iig')):
                   h=dest/(p.stem+'.h')
-                  cmd=x+['iig','--def',str(p),'--header',str(h),'--impl',str(base/(p.stem+'.iig.cpp')),'--framework-name','DriverKit','--','-I'+str(root/'iokit'),'-isysroot',sdkroot,'-target','arm64-apple-macos26','-x','c++','-std=gnu++2b','-D__IIG=1','-DDRIVERKIT_PRIVATE=1','-DPRIVATE_WIFI_ONLY=1']
+                  cmd=x+['iig','--def',str(p),'--header',str(h),'--impl',str(base/(p.stem+'.iig.cpp')),'--framework-name','DriverKit','--','-I'+str(root/'iokit'),'-isysroot',sdkroot,'-x','c++','-std=gnu++2b','-D__IIG=1','-DDRIVERKIT_PRIVATE=1','-DPRIVATE_WIFI_ONLY=1']
                   subprocess.run(cmd,check=True,cwd=base,timeout=75)
                   need(h.is_file() and not h.is_symlink() and 100<h.stat().st_size<2<<20,'IIG output '+p.name)
                   generated[h.name]=sha(h.read_bytes());print('generated',h.name,flush=True)
