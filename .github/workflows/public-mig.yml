@@ -466,6 +466,77 @@ jobs:
                   hp['initializer_resolved']=ik in hd and all(not hp[k]['init_pending'] for k in ['direct','staged'])
                   hp['api_checked']=all(checks) and hp['direct']['sha256']==hp['staged']['sha256']
                   print('HID API link and separate initializer result',hp['api_checked'],hp['initializer_resolved'])
+                  if not hp['api_checked']:return info
+                  late=dict(passed=False,executed=False,mode='none')
+                  hp['late']=late
+                  api=b'#include <IOKit/hid/IOHIDDevice.h>\nstruct TimingProbe: IOHIDDevice { IOReturn submit(AbsoluteTime t, IOBufferMemoryDescriptor *r){ return handleReportWithTime(t,r,kIOHIDReportTypeInput,0); } };\n'
+                  q=subprocess.run(cc+['-fsyntax-only','-x','c++','-'],input=api,cwd=base,capture_output=True,timeout=40)
+                  late['sync_api']=q.returncode==0
+                  print('Timestamped IOHID call type check',late['sync_api'],errors(q))
+                  def initializers(path):
+                      raw=path.read_bytes();magic,cpu,sub,kind,count,size=struct.unpack_from('<6I',raw)
+                      need((magic,cpu,sub,kind)==(0xfeedfacf,0x100000c,0xc0000002,1),'initializer object target')
+                      pos=32;slots=[]
+                      for i in range(count):
+                          kind,length=struct.unpack_from('<II',raw,pos)
+                          need(8<=length and pos+length<=32+size<=len(raw),'init load command')
+                          if kind==0x19:
+                              sections=struct.unpack_from('<I',raw,pos+64)[0];need(72+sections*80<=length,'init sections')
+                              for j in range(sections):
+                                  name,seg,addr,nbytes=struct.unpack_from('<16s16sQQ',raw,pos+72+80*j)
+                                  name=name.split(b'\0')[0];seg=seg.split(b'\0')[0]
+                                  if name in [b'__mod_init_func',b'__init_offsets']:slots.append([seg.decode(),name.decode(),nbytes])
+                          pos+=length
+                      need(pos==32+size,'init load span');return slots
+                  late['original_slots']=initializers(hobj)
+                  print('Original HID initializer registration',late['original_slots'])
+                  if not hp['init_local'] or hp['init_exported'] or late['original_slots']!=[['__DATA','__mod_init_func',8]]:return info
+                  lateobj=base/'bridge_late.o'
+                  installed=[Path('/usr/local/opt/llvm/bin/llvm-objcopy'),Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy'),Path('/usr/local/bin/llvm-objcopy')]
+                  xc=subprocess.run(['/usr/bin/xcrun','--find','llvm-objcopy'],capture_output=True,text=True,timeout=15)
+                  if xc.returncode==0 and xc.stdout.strip().startswith('/Applications/Xcode_'):installed.insert(0,Path(xc.stdout.strip()))
+                  copytool=next((opt for opt in installed if opt.is_file()),None)
+                  if copytool:
+                      q=subprocess.run([str(copytool),'--remove-section=__DATA,__mod_init_func','--globalize-symbol='+init.decode(),str(hobj),str(lateobj)],capture_output=True,cwd=base,timeout=30)
+                      late['objcopy_status']=q.returncode
+                      if not q.returncode:late['mode']='installed-llvm-objcopy'
+                  if late['mode']=='none':
+                      # Compiler-only fallback for this source: move the single C++ registration from automatic to explicit linkage.
+                      q=subprocess.run(cc+['-S',str(hsrc),'-o','-'],capture_output=True,cwd=base,timeout=60)
+                      if q.returncode:return info
+                      rows=q.stdout.decode().splitlines(True)
+                      starts=[i for i,l in enumerate(rows) if l.strip().startswith('.section') and '__mod_init_func' in l]
+                      labels=[i for i,l in enumerate(rows) if l.strip().startswith(init.decode()+':')]
+                      print('Compiler initializer sections and definitions',len(starts),len(labels))
+                      if len(starts)!=1 or len(labels)!=1:return info
+                      start=starts[0];end=next((i for i in range(start+1,len(rows)) if rows[i].strip().startswith(('.section','.subsections_via_symbols','.no_dead_strip','.build_version','.linker_option','.zerofill','.globl','.private_extern','.text'))),len(rows))
+                      items=[(i,rows[i].strip().split('//')[0].strip()) for i in range(start+1,end) if rows[i].strip()]
+                      registrations=[i for i,l in items if l.startswith(('.quad','.8byte')) and init.decode() in l]
+                      print('C++ registration count',len(registrations))
+                      if len(registrations)!=1 or any(i not in registrations and not l.startswith(('.p2align','.align')) and not l.endswith(':') and l for i,l in items):return info
+                      rows[labels[0]]='.globl '+init.decode()+'\n'+rows[labels[0]]
+                      del rows[start:end]
+                      q=subprocess.run(tools+['clang','-target','arm64e-apple-ios27.0','-c','-x','assembler','-','-o',str(lateobj)],input=''.join(rows).encode(),capture_output=True,cwd=base,timeout=45)
+                      print('Explicit C++ registration compile',q.returncode,errors(q))
+                      if q.returncode:return info
+                      late['mode']='apple-compiler-registration'
+                  late['remaining_slots']=initializers(lateobj);ldefs,luses=inventory(lateobj)
+                  late.update(object_sha256=sha(lateobj.read_bytes()),defined=sorted(ldefs),needed=sorted(luses),entry=trace(lateobj,{ik},True))
+                  print('Single explicit initializer',late['mode'],late['remaining_slots'],ldefs==hd|{ik},luses==hu)
+                  if late['remaining_slots'] or ldefs!=hd|{ik} or luses!=hu:return info
+                  proof=[]
+                  for mode,parts in [('direct',files+[obj,dev,lateobj]),('staged',[base/'spi_staged.o',lateobj])]:
+                      target=base/('explicit_'+mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(target)]+[str(f) for f in parts],cwd=base,capture_output=True,timeout=75)
+                      print('Explicit HID link',mode,q.returncode,errors(q))
+                      if q.returncode:return info
+                      ds,us=inventory(target);points=trace(target,expect|{ik},True);slots=initializers(target)
+                      prior=hp[mode];want=set(prior['needed'])-{ik}
+                      late[mode]=dict(defined=sorted(ds),needed=sorted(us),sha256=sha(target.read_bytes()),size=target.stat().st_size,slots=slots,points=points)
+                      passed=(ds==set(prior['defined'])|{ik} and us==want and len(points)==13 and {v['key'] for v in points}==expect|{ik} and all(v['tag']==15 and not v['flags']&0xc0 and v['refs']>=uses(consumer)[v['key']] for v in points) and uses(points)[ik]==1)
+                      print('HID explicit check',mode,len(ds),len(us),len(points),passed);proof.append(passed)
+                  late['passed']=all(proof) and late['direct']['sha256']==late['staged']['sha256'] and late['sync_api']
+                  print('Explicit HID registration proof',late['passed'])
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -598,9 +669,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('macOS 62-byte touch report profile, 4 headers, 8 C++ and 25 C objects; HID API subset only, initializer is reported separately, no kernel link or hardware test.')
+          print('macOS 62-byte touch report profile, 4 headers, 8 C++ and 25 C objects; 12 HID API names and explicit initializer linked; no target execution, no kernel link or hardware test.')
           PY
