@@ -72,6 +72,59 @@ jobs:
                   meta.update(routines=count,preprocessed_sha256=sha(normalized))
               return r
 
+          def header_preflight(data,base,mig,sdk):
+              out=mig.parent/'iig-public'
+              patch_url='https://raw.githubusercontent.com/UniXNU/UniXNU/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-darwin26-kpi.patch'
+              with urllib.request.urlopen(patch_url,timeout=45) as res:
+                  need(res.geturl()==patch_url,'unexpected redirect');patch=res.read(65536)
+              need(sha(patch)=='329377813816cefb7546b7e3f79933dffe24ea5e75a4f4df569453137ee01781','public patch changed')
+              def tree(d):return sha(json.dumps({n:sha(b) for n,b in d.items()},sort_keys=True,separators=(',',':')).encode())
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  dk={};headers={}
+                  for e in z.infolist():
+                      n=e.filename.removeprefix('xnu-'+REV+'/')
+                      if n==e.filename or '..' in n or e.file_size>4<<20:continue
+                      if re.fullmatch(r'iokit/DriverKit/[A-Za-z0-9_]+[.](?:iig|h)',n):dk[n]=z.read(e)
+                      if re.fullmatch(r'(?:osfmk|libkern|iokit|bsd|pexpert|EXTERNAL_HEADERS)/[a-zA-Z0-9.+_/-]+[.]h',n):headers[n]=z.read(e)
+              need(len(dk)==35 and tree(dk)=='3136e8af4ea40ddc07a4c55c1f160795676c3c13b7a38f00b14a52b72747bc86','DriverKit subset')
+              need(len(headers)==1897 and tree(headers)=='b366abc6ec1eb0956dae94ce6d03120f5d816bc675952bcb34154e75fc68ea94','XNU header subset')
+              # Only the three pinned additive hunks for the published interface definitions.
+              lines=patch.splitlines(True)
+              for stem,at,lo,hi in [('IOService',593,254,270),('IOService',40,246,247),('OSObject',84,281,282)]:
+                  n='iokit/DriverKit/'+stem+'.iig';v=dk[n].splitlines(True)
+                  need(all(x.startswith(b'+') for x in lines[lo:hi]),'invalid addition')
+                  v[at:at]=[x[1:] for x in lines[lo:hi]];dk[n]=b''.join(v)
+              need(tree(dk)=='88dc1f9106f21e11e844c85a5bf8087734bc1b061ca21e819e4227f81d5bc46f','interface mismatch')
+              root=base/'public';dest=out/'DriverKit';dest.mkdir(parents=True)
+              for n,b in dk.items():put(root/n,b)
+              x=['/usr/bin/xcrun','--sdk','macosx']
+              sdkroot=subprocess.check_output(x+['--show-sdk-path'],text=True,timeout=20).strip()
+              cxx=x+['clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-fsyntax-only','-x','c++']
+              builtins={}
+              for op in ['types_compatible','type_signature','type_summary']:
+                  test='#if !__has_builtin(__builtin_xnu_'+op+')\n#error unavailable\n#endif\n'
+                  builtins[op]=subprocess.run(cxx+['-'],input=test.encode(),capture_output=True,timeout=15).returncode==0
+              print('Apple Clang builtin probes:',builtins,flush=True)
+              generated={}
+              for p in sorted((root/'iokit/DriverKit').glob('*.iig')):
+                  h=dest/(p.stem+'.h')
+                  cmd=x+['iig','--def',str(p),'--header',str(h),'--impl',str(base/(p.stem+'.iig.cpp')),'--framework-name','DriverKit','--','-I'+str(root/'iokit'),'-isysroot',sdkroot,'-target','arm64-apple-macos26','-x','c++','-std=gnu++2b','-D__IIG=1','-DDRIVERKIT_PRIVATE=1','-DPRIVATE_WIFI_ONLY=1']
+                  subprocess.run(cmd,check=True,cwd=base,timeout=25)
+                  need(h.is_file() and not h.is_symlink() and 100<h.stat().st_size<2<<20,'IIG output '+p.name)
+                  generated[h.name]=sha(h.read_bytes());print('generated',h.name,flush=True)
+              need(len(generated)==18,'missing IIG headers')
+              for n,b in headers.items():
+                  if n not in dk:put(root/n,b)
+              resource=Path(subprocess.check_output(x+['clang','-print-resource-dir'],text=True,timeout=20).strip())/'include'
+              groups=['IOKit/IOLib.h','IOKit/IOService.h','IOKit/IOBufferMemoryDescriptor.h','IOKit/IOPlatformExpert.h']
+              flags=['-nostdinc','-isystem',str(resource),'-I'+str(out),'-I'+str(mig),*['-I'+str(root/d) for d in ['bsd','osfmk','EXTERNAL_HEADERS','libkern','pexpert','iokit','osfmk/libsa']],*DEFINES[1:],'-DPRIVATE','-D__APPLE_API_PRIVATE','-DAPPLE','-fsized-deallocation','-ferror-limit=2']
+              smoke={}
+              for n in groups:
+                  q=subprocess.run(cxx+flags+['-'],input=('#include <'+n+'>\n').encode(),capture_output=True,timeout=30)
+                  smoke[n]=q.returncode==0
+                  print('syntax-only',n,smoke[n],[s.split('error: ')[-1][:150] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2])
+              save(out/'iig.json',dict(revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
+
           def mac_job(manifest,destination):
               need(platform.system()=='Darwin' and platform.machine()=='x86_64','requires Intel macOS runner')
               os.environ['DEVELOPER_DIR']=XCODE
@@ -107,6 +160,8 @@ jobs:
                   save(destination/'receipt.json',dict(revision=REV,inputs=manifest,headers=r,sdk_versions=sdk,
                        host_arch='x86_64',mig_arch='arm64',kernel_built=False,device_access=False,scope='public XNU MIG export-header experiment only'))
 
+                  header_preflight(data,base,destination,sdk)
+
           mac_job(inputs, Path.cwd()/'mig-public')
           PY
       - name: Retain public headers and receipt for one day
@@ -116,5 +171,14 @@ jobs:
           path: |
             mig-public/mach/*.h
             mig-public/receipt.json
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retain only public IIG headers and diagnostics for one day
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: xnu-iig-public
+          path: |
+            iig-public/DriverKit/*.h
+            iig-public/iig.json
           retention-days: 1
           if-no-files-found: error
