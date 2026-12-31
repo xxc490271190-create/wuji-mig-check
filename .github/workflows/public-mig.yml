@@ -4,7 +4,7 @@ name: Public XNU MIG header check
 permissions: {}
 jobs:
   public-mig:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 12
     steps:
       - name: Verify public Apple inputs and generate interface headers
@@ -73,9 +73,14 @@ jobs:
               return r
 
           def mac_job(manifest,destination):
-              need(platform.system()=='Darwin' and platform.machine()=='arm64','requires Apple Silicon macOS runner')
+              need(platform.system()=='Darwin' and platform.machine()=='x86_64','requires Intel macOS runner')
               os.environ['DEVELOPER_DIR']=XCODE
               need(Path(XCODE).is_dir(),'the pinned Xcode is not available')
+              macros=subprocess.check_output(['/usr/bin/xcrun','--sdk','macosx','clang',
+                     '-arch','arm64','-dM','-E','-x','c','-'],input=b'',timeout=25).splitlines()
+              need(b'#define __arm64__ 1' in macros and not any(line.startswith(b'#define __x86_64__ ')
+                   for line in macros),'wrong cross-preprocessing target')
+              print('MIG host: x86_64; requested target: arm64')
               sdk={name:subprocess.check_output(['/usr/bin/xcrun','--sdk',name,'--show-sdk-version'],text=True,timeout=25).strip()
                    for name in ['macosx','iphoneos']}
               url='https://codeload.github.com/apple-oss-distributions/xnu/zip/'+REV
@@ -100,7 +105,7 @@ jobs:
                       meta['header_sha256']=sha(body)
                       print('generated',header,len(body))
                   save(destination/'receipt.json',dict(revision=REV,inputs=manifest,headers=r,sdk_versions=sdk,
-                       kernel_built=False,device_access=False,scope='public XNU MIG export-header experiment only'))
+                       host_arch='x86_64',mig_arch='arm64',kernel_built=False,device_access=False,scope='public XNU MIG export-header experiment only'))
 
           mac_job(inputs, Path.cwd()/'mig-public')
           PY
