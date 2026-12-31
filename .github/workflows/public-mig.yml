@@ -288,16 +288,30 @@ jobs:
                       symbol=data[strings+v:data.index(0,strings+v,strings+size)]
                       if sha(symbol) in subset:
                           seen.append(dict(unit=path.stem,key=sha(symbol),refs=refs.get(i,0),flags=desc,tag=tag,value=value,section=sec))
-                          print('input-only symbol',path.stem,symbol.decode('ascii','replace')[:100],refs.get(i,0),desc,tag,value)
+                          print('checked symbol',path.stem,symbol.decode('ascii','replace')[:100],refs.get(i,0),desc,tag,value)
                   return seen
               observed=[r for f in files for r in trace(f,missing)]
               print('link differences',len(missing),len(extra),len(defined-exports),len(exports-defined))
-              unused={k for k in missing if any(r['key']==k for r in observed) and all(r['refs']==0 and r['value']==0 and r['tag']==1 and r['section']==0 and r['flags'] in (0,1) for r in observed if r['key']==k)}
-              ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and not extra and missing==unused)
+              expected={'attach':set(['wuji_bt','wuji_wifi_stage2','wuji_adsp_pas']),'mask':set(['wuji_bt','wuji_wifi_stage2'])}
+              labels={sha(('l_armcpu_spi_'+k+'.ptrauth').encode()):v for k,v in expected.items()}
+              drivers={sha(('_armcpu_spi_'+k).encode()):v for k,v in expected.items()}
+              def records(rows,keys,zero):
+                  pairs=[(r['key'],r['unit']) for r in rows]
+                  want={(k,u) for k,units in keys.items() for u in units}
+                  return len(pairs)==len(want) and set(pairs)==want and all((r['refs']==0 if zero else r['refs']>0) and r['tag']==1 and r['section']==0 and r['value']==0 and r['flags']==0x40 for r in rows)
+              before=[r for f in files for r in trace(f,drivers)]
+              after=trace(result,drivers)
+              unused={r['key'] for r in observed if r['refs']==0}
+              counts=lambda rows:{k:sum(r['refs'] for r in rows if r['key']==k) for k in drivers}
+              stable=(drivers.keys()<=imports and records(before,drivers,False) and records(after,{k:{'partial'} for k in drivers},False) and counts(before)==counts(after))
+              print('matched driver relocations',counts(before),counts(after),stable)
+              ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and not extra
+                  and missing==unused==labels.keys() and records(observed,labels,True) and stable)
               return dict(units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
                           platforms=platforms,relocations=relocations,defined=sorted(exports),needed=sorted(imports),
                           input_definitions=len(defined),input_external=len(needed-defined),consistent=ok,kernel_linked=False,
-                          removed=sorted(missing),added=sorted(extra),observations=observed,zero_reference_only=sorted(unused))
+                          removed=sorted(missing),added=sorted(extra),observations=observed,zero_reference_only=sorted(unused),
+                          before=before,after=after,driver_relocations_preserved=stable)
 
           def header_preflight(data,base,mig,sdk):
               out=mig.parent/'iig-public'
