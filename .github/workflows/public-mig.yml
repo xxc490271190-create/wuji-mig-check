@@ -565,6 +565,52 @@ jobs:
                       print('HID explicit check',mode,len(ds),len(us),len(points),passed);proof.append(passed)
                   late['passed']=all(proof) and late['direct']['sha256']==late['staged']['sha256'] and late['sync_api']
                   print('Explicit HID registration proof',late['passed'])
+                  if not late['passed']:return info
+                  # Inspect only named public objects. Keep diagnostic counts, names and section digests, not code.
+                  def spans(target):
+                      raw=target.read_bytes();count,total=struct.unpack_from('<II',raw,16)
+                      cursor=32;result={}
+                      for _ in range(count):
+                          kind,length=struct.unpack_from('<II',raw,cursor)
+                          need(8<=length and cursor+length<=32+total<=len(raw),'section header bounds')
+                          if kind==0x19:
+                              n=struct.unpack_from('<I',raw,cursor+64)[0];need(72+n*80<=length,'section list')
+                              for j in range(n):
+                                  offset=cursor+72+80*j
+                                  sec,seg,addr,size,loc,align,rel,num,attrs=struct.unpack_from('<16s16sQQIIIII',raw,offset)
+                                  sec=sec.split(b'\0')[0].decode();seg=seg.split(b'\0')[0].decode()
+                                  if sec not in ['__text','__mod_init_func','__init_offsets']:continue
+                                  label=seg+','+sec
+                                  need(label not in result and loc+size<=len(raw) and rel+8*num<=len(raw),'section readback')
+                                  result[label]=dict(bytes=size,sha256=sha(raw[loc:loc+size]),relocations=num)
+                          cursor+=length
+                      need(cursor==32+total and '__TEXT,__text' in result,'text presence')
+                      return result
+                  ins=[(t.stem,initializers(t)) for t in files+[obj,dev]]
+                  ins={n:rows for n,rows in ins if rows}
+                  rawsec=spans(hobj);latesec=spans(lateobj)
+                  print('Other compiler-managed initializer sections',ins)
+                  print('HID text and relocation count unchanged',rawsec['__TEXT,__text']==latesec['__TEXT,__text'])
+                  extra=set(late['direct']['needed'])-bu
+                  listed=subprocess.check_output(tools+['nm','-gju',str(hobj)],cwd=base,timeout=30).splitlines()
+                  names=sorted({n.strip().decode('ascii') for n in listed if sha(n.strip()) in extra})
+                  need(len(names)==len(extra) and all(re.fullmatch('[a-zA-Z_][a-zA-Z0-9_.$]*',n) and len(n)<480 for n in names),'public API inventory')
+                  print('Additional public external names',len(names),'IOHIDDevice names',sum('11IOHIDDevice' in n for n in names))
+                  probe=b'''#include <IOKit/hid/IOHIDDevice.h>
+                  #include <libkern/c++/OSString.h>
+                  struct CheckHID: IOHIDDevice {
+                      bool check(IORegistryEntry *obj,OSString *name,IOBufferMemoryDescriptor *report, AbsoluteTime time,const char *value) {
+                          IORegistryEntry *parent=obj->copyParentEntry(gIOServicePlane);
+                          bool good=name->isEqualTo(value) && obj->getRegistryEntryID()!=0;
+                          OSSafeReleaseNULL(parent);
+                          return good && handleReportWithTime(time,report,kIOHIDReportTypeInput,0)==kIOReturnSuccess;
+                      }
+                  };
+                  '''
+                  q=subprocess.run(cc+['-fsyntax-only','-x','c++','-'],input=probe,cwd=base,capture_output=True,timeout=45)
+                  print('Public reference, string, time and service declarations',q.returncode,errors(q))
+                  late['inspection']=dict(original=rawsec,explicit=latesec,additional_public_names=names,other_initializers=ins,api_types=q.returncode==0,
+                      passed=q.returncode==0 and rawsec['__TEXT,__text']==latesec['__TEXT,__text'] and sum(row[2] for rows in ins.values() for row in rows)==16)
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -697,7 +743,7 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('inspection',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
