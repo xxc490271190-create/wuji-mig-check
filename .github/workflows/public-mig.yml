@@ -197,6 +197,69 @@ jobs:
                   print('interface counts',u,{k:len(v) for k,v in symbols.items()},dict(categories))
               return report
 
+          def partial_check(base,flags,report):
+              stems='adsp_pas_proto audio_gpr_proto aw86937 aw88480_proto battmgr bt_proto dpu_direct_proto gcc_arbiter geni_i2c goodix_proto haptics_patterns qcom_glink qcom_mdt qcom_qmp qcom_qrtr qcom_rpmh qcom_smem qcom_smp2p scmi_cpufreq_proto sensors_pb sensors_ssc sscpack_fs wifi_dma wifi_proto'.split()
+              names=['wuji_'+n+'.c' for n in stems]
+              repo,rev,prefix,_=DEPS['board']
+              buf=fetch('https://codeload.github.com/'+repo+'/zip/'+rev,8<<20)
+              with zipfile.ZipFile(io.BytesIO(buf)) as z:
+                  need(z.comment==rev.encode() and len(z.infolist())<2500,'board archive')
+                  selected={n:z.read(z.namelist()[0]+prefix+n) for n in names}
+              need(len(selected)==24 and tree_id(selected)=='ff7da046c70e0498bf4bced996ad707788e2b23757255141a1461fb5dfd23bf1','C source drift')
+              tools=['/usr/bin/xcrun','--sdk','iphoneos']
+              files=[base/(u+'.o') for u in UNITS]
+              stats={}
+              for n,body in selected.items():
+                  src=base/'board'/n;put(src,body)
+                  obj=base/(src.stem+'.o')
+                  cmd=tools+['clang','-target','arm64e-apple-ios27.0','-std=gnu11','-mkernel','-ffreestanding','-Oz','-mgeneral-regs-only','-fno-stack-protector','-Werror=implicit-function-declaration','-Werror=incompatible-sysroot']
+                  cmd+=[a for a in flags if a!='-fsized-deallocation']+['-c',str(src),'-o',str(obj)]
+                  q=subprocess.run(cmd,cwd=base,capture_output=True,timeout=45)
+                  if q.returncode:print(n,q.stderr.decode('utf8','replace')[-800:])
+                  need(q.returncode==0,'C unit '+n)
+                  data=obj.read_bytes();m,c,s,t=struct.unpack_from('<4I',data)
+                  need((m,c,s&255,t)==(0xfeedfacf,0x100000c,2,1),'C target')
+                  stats[n]=dict(source=sha(body),object=sha(data),size=len(data),warnings=q.stderr.count(b'warning: '))
+                  files.append(obj)
+              need(len(report)==6 and all(r['compiled'] for r in report.values()),'missing C++ units')
+              print('Apple C and C++ objects:',len(stats),len(report))
+              def inventory(path):
+                  def names_for(flag):
+                      rows=subprocess.check_output(tools+['nm',flag,str(path)],cwd=base,timeout=30).splitlines()
+                      return {sha(line.strip()) for line in rows if line.strip()}
+                  return names_for('-gjU'),names_for('-gju')
+              defined=set();needed=set()
+              for f in files:
+                  defs,uses=inventory(f)
+                  need(not defined.intersection(defs),'duplicate external definitions')
+                  defined.update(defs);needed.update(uses)
+              result=base/'partial.o'
+              args=tools+['ld','-r','-arch','arm64e','-platform_version','ios','27.0','26.5','-o',str(result)]+[str(p) for p in files]
+              q=subprocess.run(args,cwd=base,capture_output=True,timeout=70)
+              print('Apple ld -r:',q.returncode,q.stderr.decode('utf8','replace')[-900:])
+              need(q.returncode==0,'relocatable link')
+              merged=result.read_bytes();m,c,s,t,n,sz=struct.unpack_from('<6I',merged)
+              need((m,c,s&255,t)==(0xfeedfacf,0x100000c,2,1),'partial target')
+              off=32;platforms=[];relocations=0
+              for _ in range(n):
+                  kind,size=struct.unpack_from('<II',merged,off)
+                  need(size>=8 and off+size<=32+sz<=len(merged),'load commands')
+                  if kind==0x32:platforms.append(struct.unpack_from('<II',merged,off+8))
+                  if kind==0x19:
+                      count=struct.unpack_from('<I',merged,off+64)[0]
+                      need(72+80*count<=size,'section bounds')
+                      for i in range(count):
+                          start,num=struct.unpack_from('<II',merged,off+72+80*i+56)
+                          need(start+8*num<=len(merged),'relocations')
+                          relocations+=num
+                  off+=size
+              exports,imports=inventory(result)
+              print('object inventory:',len(defined),len(needed-defined),len(exports),len(imports),platforms,relocations)
+              ok=(off==32+sz and platforms==[(2,27<<16)] and relocations>0 and exports==defined and imports==needed-defined)
+              return dict(units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
+                          platforms=platforms,relocations=relocations,defined=sorted(exports),needed=sorted(imports),
+                          input_definitions=len(defined),input_external=len(needed-defined),consistent=ok,kernel_linked=False)
+
           def header_preflight(data,base,mig,sdk):
               out=mig.parent/'iig-public'
               patch_url='https://raw.githubusercontent.com/UniXNU/UniXNU/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-darwin26-kpi.patch'
@@ -250,7 +313,8 @@ jobs:
                   smoke[n]=q.returncode==0
                   print('syntax-only',n,smoke[n],[s.split('error: ')[-1][:150] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2])
               report=board_compile(base,cxx,flags)
-              save(out/'iig.json',dict(public_board=report,board_profile=tree(headers),public_dependencies=DEPS,revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
+              partial=partial_check(base,flags,report)
+              save(out/'iig.json',dict(partial=partial,public_board=report,board_profile=tree(headers),public_dependencies=DEPS,revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
 
           def mac_job(manifest,destination):
               need(platform.system()=='Darwin' and platform.machine()=='x86_64','requires Intel macOS runner')
@@ -316,9 +380,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('4 header checks and 6 public compile-only checks passed; no kernel link or hardware test.')
+          print('4 headers, 6 C++ and 24 C objects; relocatable link only, no kernel link or hardware test.')
           PY
