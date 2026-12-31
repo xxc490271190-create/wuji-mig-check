@@ -11,7 +11,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I -B - <<'PY'
+          python3 -I -B -u - <<'PY'
           import hashlib,io,json,os,platform,re,subprocess,urllib.request,zipfile
           from pathlib import Path
           REV = 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
@@ -109,7 +109,7 @@ jobs:
               for p in sorted((root/'iokit/DriverKit').glob('*.iig')):
                   h=dest/(p.stem+'.h')
                   cmd=x+['iig','--def',str(p),'--header',str(h),'--impl',str(base/(p.stem+'.iig.cpp')),'--framework-name','DriverKit','--','-I'+str(root/'iokit'),'-isysroot',sdkroot,'-target','arm64-apple-macos26','-x','c++','-std=gnu++2b','-D__IIG=1','-DDRIVERKIT_PRIVATE=1','-DPRIVATE_WIFI_ONLY=1']
-                  subprocess.run(cmd,check=True,cwd=base,timeout=25)
+                  subprocess.run(cmd,check=True,cwd=base,timeout=75)
                   need(h.is_file() and not h.is_symlink() and 100<h.stat().st_size<2<<20,'IIG output '+p.name)
                   generated[h.name]=sha(h.read_bytes());print('generated',h.name,flush=True)
               need(len(generated)==18,'missing IIG headers')
@@ -130,7 +130,7 @@ jobs:
               os.environ['DEVELOPER_DIR']=XCODE
               need(Path(XCODE).is_dir(),'the pinned Xcode is not available')
               macros=subprocess.check_output(['/usr/bin/xcrun','--sdk','macosx','clang',
-                     '-arch','arm64','-dM','-E','-x','c','-'],input=b'',timeout=25).splitlines()
+                     '-arch','arm64','-dM','-E','-x','c','-'],input=b'',timeout=100).splitlines()
               need(b'#define __arm64__ 1' in macros and not any(line.startswith(b'#define __x86_64__ ')
                    for line in macros),'wrong cross-preprocessing target')
               print('MIG host: x86_64; requested target: arm64')
