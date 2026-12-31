@@ -1,0 +1,104 @@
+name: Public HID interface preflight
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  header-only:
+    runs-on: macos-26-intel
+    timeout-minutes: 7
+    steps:
+      - name: Generate one public interface twice, compare with Xcode
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          python3 -I -B -u - <<'PY'
+          from pathlib import Path
+          import hashlib, io, json, re, subprocess, urllib.request, zipfile
+          def need(ok, why):
+              if not ok: raise ValueError(why)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def fetch(url, limit):
+              with urllib.request.urlopen(url, timeout=45) as f:
+                  need(f.geturl()==url, 'redirect')
+                  b=f.read(limit+1)
+                  need(0<len(b)<=limit, 'size')
+                  return b
+          def tree(files):
+              return sha(json.dumps({n:sha(b) for n,b in files.items()},sort_keys=True,separators=(',',':')).encode())
+          def put(p,b):
+              p.parent.mkdir(parents=True,exist_ok=True)
+              with p.open('xb') as f: f.write(b)
+          xnu='ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
+          hid='e31e90a24c27ad6cbe981650d12a1a4124065b03'
+          core='4a9aab78c1f42c1819ad8e994da7743e4ad1e14a'
+          raw='https://raw.githubusercontent.com/'
+          x=fetch('https://codeload.github.com/apple-oss-distributions/xnu/zip/'+xnu,60<<20)
+          dk={}
+          with zipfile.ZipFile(io.BytesIO(x)) as z:
+              need(z.comment==xnu.encode(),'XNU revision')
+              for e in z.infolist():
+                  n=e.filename.removeprefix('xnu-'+xnu+'/')
+                  if re.fullmatch(r'iokit/DriverKit/[A-Za-z0-9_]+[.](?:iig|h)',n):
+                      need(n not in dk and e.file_size<2<<20,'DriverKit input')
+                      dk[n]=z.read(e)
+          need(len(dk)==35 and tree(dk)=='3136e8af4ea40ddc07a4c55c1f160795676c3c13b7a38f00b14a52b72747bc86','DriverKit subset')
+          p=fetch(raw+'UniXNU/UniXNU/'+core+'/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-darwin26-kpi.patch',65536)
+          need(sha(p)=='329377813816cefb7546b7e3f79933dffe24ea5e75a4f4df569453137ee01781','interface inputs')
+          for name,pos,a,b in [('IOService',593,254,270),('IOService',40,246,247),('OSObject',84,281,282)]:
+              n='iokit/DriverKit/'+name+'.iig'
+              body=dk[n].splitlines(True)
+              extra=p.splitlines(True)[a:b]
+              need(len(extra)==b-a and all(l.startswith(b'+') for l in extra),'interface declarations')
+              body[pos:pos]=[l[1:] for l in extra]
+              dk[n]=b''.join(body)
+          need(tree(dk)=='88dc1f9106f21e11e844c85a5bf8087734bc1b061ca21e819e4227f81d5bc46f','interface group')
+          root=Path.cwd()/'public'
+          for n,b in dk.items(): put(root/n,b)
+          prefix=raw+'apple-oss-distributions/IOHIDFamily/'+hid+'/'
+          src=fetch(prefix+'HIDDriverKit/IOHIDDevice.iig',120000)
+          types=fetch(prefix+'IOHIDFamily/IOHIDDeviceTypes.h',120000)
+          need(sha(src)=='a0f104f0e3c10023b58707ae92f24d5ca4edf58528a776ed0932b3b785dca94d','HID definition')
+          need(sha(types)=='1cd972c2cbaa12e32e4fc2e057843105f8880c82b1e513fe9038017ac3d9b8a9','HID types')
+          definition=root/'iokit/HIDDriverKit/IOHIDDevice.iig'
+          put(definition,src)
+          put(definition.with_name('IOHIDDeviceTypes.h'),types)
+          tools=['/usr/bin/xcrun','--sdk','macosx']
+          sdk=subprocess.check_output(tools+['--show-sdk-path'],text=True,timeout=20).strip()
+          outputs=[]
+          for run in ['one','two']:
+              folder=Path.cwd()/run
+              folder.mkdir()
+              h=folder/'IOHIDDevice.h'
+              cmd=tools+['iig','--def',str(definition),'--header',str(h),'--impl',str(folder/'test.cpp'),'--framework-name','HIDDriverKit','--','-I'+str(root/'iokit'),'-isysroot',sdk,'-x','c++','-std=gnu++2b','-D__IIG=1','-DDRIVERKIT_PRIVATE=1','-DPRIVATE_WIFI_ONLY=1']
+              subprocess.run(cmd,check=True,cwd=folder,timeout=60)
+              data=h.read_bytes()
+              need(100<len(data)<2<<20 and b'generated from IOHIDDevice.iig' in data and b'\0' not in data,'generated header')
+              need(str(Path.cwd()).encode() not in data,'nonportable path')
+              outputs.append(data)
+          need(outputs[0]==outputs[1],'nonrepeatable output')
+          def ids(data):
+              return {n.decode():v.decode().lower() for n,v in re.findall(rb'(?m)^#define\s+(IOHIDDevice_\w+_ID)\s+(0x[0-9a-fA-F]+)',data)}
+          header=outputs[0]
+          public=ids(header)
+          need(len(public)>=3,'generated selectors')
+          reference=Path(sdk)/'System/Library/Frameworks/Kernel.framework/Versions/A/Headers/HIDDriverKit/IOHIDDevice.h'
+          observed=ids(reference.read_bytes()) if reference.is_file() else {}
+          shared=sorted(set(public)&set(observed))
+          conflicts=[n for n in shared if public[n]!=observed[n]]
+          doc=dict(xnu=xnu,hid=hid,interface_tree=tree(dk),source=sha(src),types=sha(types),header=sha(header),repeated=2,generated_ids=public,shared=shared,conflicts=conflicts,sdk_available=reference.is_file(),sdk_headers_exported=False,device_access=False,kernel_built=False)
+          print('Generated bytes',len(header),'identifiers',len(public),'SDK overlap',len(shared),'mismatches',len(conflicts))
+          put(Path('receipt/summary.json'),(json.dumps(doc,indent=2,sort_keys=True)+'\n').encode())
+          put(Path('receipt/HIDDriverKit/IOHIDDevice.h'),header)
+          need(not conflicts,'SDK mismatch')
+          PY
+      - name: Keep only public IIG output and comparison metadata
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: hid-interface-public
+          path: |
+            receipt/summary.json
+            receipt/HIDDriverKit/IOHIDDevice.h
+          retention-days: 1
+          if-no-files-found: error
