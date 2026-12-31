@@ -208,7 +208,7 @@ jobs:
               need(len(selected)==24 and tree_id(selected)=='ff7da046c70e0498bf4bced996ad707788e2b23757255141a1461fb5dfd23bf1','C source drift')
               tools=['/usr/bin/xcrun','--sdk','iphoneos']
               files=[base/(u+'.o') for u in UNITS]
-              stats={}
+              stats={};c_sites={}
               for n,body in selected.items():
                   src=base/'board'/n;put(src,body)
                   obj=base/(src.stem+'.o')
@@ -220,6 +220,7 @@ jobs:
                   data=obj.read_bytes();m,c,s,t=struct.unpack_from('<4I',data)
                   need((m,c,s&255,t)==(0xfeedfacf,0x100000c,2,1),'C target')
                   stats[n]=dict(source=sha(body),object=sha(data),size=len(data),warnings=q.stderr.count(b'warning: '))
+                  c_sites[n]=[[m[1],int(m[2]),m[3]] for m in re.finditer(r'([^/\s:]+):(\d+):\d+: warning: [^\n]*?\[(-W[^\]]+)\]',q.stderr.decode('utf8','replace'))]
                   files.append(obj)
               need(len(report)==6 and all(r['compiled'] for r in report.values()),'missing C++ units')
               print('Apple C and C++ objects:',len(stats),len(report))
@@ -328,6 +329,12 @@ jobs:
                   info['implementation']=trace(obj,drivers,True)
                   need(strong(info['implementation']) and not pd&exports,'provider definition conflict')
                   expected_imports=(imports|pu)-pd
+                  alias=sha(b'l_sheng_sched_has_active_gpu_render.ptrauth')
+                  gpu=sha(b'_sheng_sched_has_active_gpu_render')
+                  info['c_warning_sites']=c_sites
+                  info['alias']=trace(obj,{alias});info['gpu']=trace(obj,{gpu})
+                  tests=[records(info['alias'],{alias:{'ArmCpu'}},True),records(info['gpu'],{gpu:{'ArmCpu'}},False),{alias,gpu}<=pu,not {alias,gpu}&imports]
+                  print('ArmCpu weak inputs',tests)
                   for mode,parts in [('direct',files+[obj]),('staged',[result,obj])]:
                       path=base/(mode+'.o')
                       q=subprocess.run(args[:args.index('-o')+1]+[str(path)]+[str(f) for f in parts],cwd=base,capture_output=True,timeout=70)
@@ -339,8 +346,13 @@ jobs:
                       lost=expected_imports-us;added=us-expected_imports
                       print('ArmCpu inventory',mode,len(ds),len(us),len(lost),len(added),strong(found))
                       info[mode]=dict(output_sha256=sha(b),size=len(b),subtype=s,implementation=found,defined=sorted(ds),needed=sorted(us),removed=sorted(lost),added=sorted(added))
-                      if ds!=exports|pd or us!=expected_imports or not strong(found) or set(drivers)&us:return info
-                  info['passed']=True
+                      real=trace(path,{gpu});info[mode]['gpu']=real
+                      check=(ds==exports|pd and not added and lost=={alias} and gpu in us and strong(found) and not set(drivers)&us
+                             and records(real,{gpu:{mode}},False) and len(info['gpu'])==1 and real[0]['refs']==info['gpu'][0]['refs']
+                             and counts(found)==counts(before) and s==info[mode]['subtype']==0xc0000002)
+                      print('Verified original functions and relocation totals',mode,check)
+                      tests.append(check)
+                  info['passed']=len(tests)==6 and all(tests)
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
