@@ -1,0 +1,115 @@
+name: Public XNU MIG header check
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  public-mig:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - name: Verify public Apple inputs and generate interface headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import hashlib,io,json,os,platform,re,subprocess,urllib.request,zipfile
+          from pathlib import Path
+          REV = 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
+          DEFINES = ['-D__MIG__=1', '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DXNU_KERNEL_PRIVATE=1', '-DXNU_TARGET_OS_OSX=1', '-DARM64_BOARD_CONFIG_BCM2837=1']
+          XCODE = '/Applications/Xcode_26.6.app/Contents/Developer'
+          inputs = {'osfmk/mach/Makefile': '2f9f440ed587a9282101cf00697d402ace65ecb40c3080c8e2874e66a6ba80a2', 'osfmk/mach/arm/thread_state.h': 'ab91af1d14bd3ff1e028709e7d4db215eac0df620ff81ad3aa38ae295a50aed0', 'osfmk/mach/clock.defs': '7c97eebd4acbf12ad982b60a0f9b383feddf917f305c765f5d609a74a0dcf22e', 'osfmk/mach/clock_priv.defs': 'b4e60320ec4b05c3cca3473e7015227dd78d0176e23f6baadc87f7474ead5335', 'osfmk/mach/clock_reply.defs': '9d3f939e8d78da25deed658740b15217c3aa335613478ba78b9f74208a765106', 'osfmk/mach/clock_types.defs': 'f75d2c4b312ebf55f171ad5bcf0f3d4e9d3228d8fa36f3a8a400f3928ee879c5', 'osfmk/mach/exc.defs': '57e98c00636fef68f0dd9a373e92ba15947a40ac263b036d6b94e3ae70ca727a', 'osfmk/mach/host_priv.defs': '67714620eed7afb09a49ef1d55c4cee1b009f2243ac644e6d72c58ef4af1cab8', 'osfmk/mach/host_security.defs': '1bc8af165c9877579fa748028bc27d3c3ed3f2837792fd761b7b0f55828ec402', 'osfmk/mach/mach_exc.defs': '3ddbd5d01091643dab842d6b153fe3ae0de65498f28fb4afc51dd3c6d6637b4d', 'osfmk/mach/mach_host.defs': '580e6c1b2c2d15b6ac71d1a63c44fa0e3c8872e5da9bc0d8dd48845789706b53', 'osfmk/mach/mach_interface.h': '7cdd657ba2f518372b279cdd9f869ce668362984684d69d24e200f7a840f5f63', 'osfmk/mach/mach_port.defs': 'f0a51838fbec52fe636068bf909f32edb5b5ffd3e2cc7fda2686220cd63d07f9', 'osfmk/mach/mach_types.defs': '28475124aa9482a6bf665a5f72f549c29e4dd8397ad57497963312ea58fde13f', 'osfmk/mach/machine/machine_types.defs': 'a5c4ff0d4e6d243dc88b8cc150439fbf8b579ace9629b6a9263c2773b6147911', 'osfmk/mach/machine/thread_state.h': 'c3f5251c26e2bd1eaad3d57df544254e8ce4ffadde120c5394badcf24f9d6086', 'osfmk/mach/notify.defs': '84168a4578177d0036d380033ebb54c47ca156af0fa9019b95fcc2dde8f443e2', 'osfmk/mach/processor.defs': '7e2e9d1f8121da22732350b609a0c9f8f5fca47edc288b54289c2acdc9391af5', 'osfmk/mach/processor_set.defs': '18e49c9a0c4aabce0ff158ffd86d792d39c0b5fac946298ca20df207b915dd27', 'osfmk/mach/semaphore.h': '7fed6106a3e3a677a617b1e2e35f083b97d3067b8c80146aa3e5d83bdc41190d', 'osfmk/mach/std_types.defs': 'b1430ce3525e3509c76867c9303f8930e391784d3115634f7233b7d766d5cdef', 'osfmk/mach/task.defs': 'f5c7269165d61c377164ee322da38a56493cdfc165bd16b1dc0706b9aff16ad7', 'osfmk/mach/thread_act.defs': '90eeb14514697e9a765848cf7583ff38903ea65b3db91edfd291d4913d9c8d4d', 'osfmk/mach/upl.defs': '8fc85c94a8d790c264ba6ec8787a7a5f848a5f0fec241b60a22ab8ede545ac8b', 'osfmk/mach/vm_map.defs': '713c655e6ed6b79141161bb19c50a209aa1dc7e0032c0fb8fb211bc0c1735887', 'osfmk/mach_debug/mach_debug_types.defs': 'c020656db89b907e13b636d9aa1a6fe97f7cf812c0f2ca7e8e968e937adbc47e'}
+          def need(c,msg):
+              if not c:raise ValueError(msg)
+
+          def sha(data):return hashlib.sha256(data).hexdigest()
+
+          def put(p,data):
+              p.parent.mkdir(parents=True,exist_ok=True)
+              with p.open('xb') as f:f.write(data if isinstance(data,bytes) else data.encode())
+
+          def save(p,obj):put(p,json.dumps(obj,indent=2,sort_keys=True)+'\n')
+
+          def stage(data,manifest,base):
+              need(len(manifest)==26,'input inventory')
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  need(z.comment==REV.encode(),'XNU Git revision differs')
+                  need(len(z.infolist())<30000,'unexpected archive')
+                  for n,h in manifest.items():
+                      need(re.fullmatch('osfmk/(?:mach|mach_debug)/(?:[a-z_]+/)?[A-Za-z_]+(?:\\.h|\\.defs)?',n),'unplanned source')
+                      e=z.getinfo('xnu-'+REV+'/'+n)
+                      need(e.file_size<1<<20,'unexpected source length')
+                      b=z.read(e);need(sha(b)==h,'XNU source changed: '+n)
+                      put(base/n,b)
+
+          def plan(base):
+              root=base/'osfmk/mach'
+              includes=re.findall(r'#include <mach/([^>]+)\.h>',(root/'mach_interface.h').read_text('utf8'))
+              make=(root/'Makefile').read_text('utf8').replace('\\\n',' ')
+              def rule(name):
+                  return set(re.search('(?m)^'+name+r'\s*=\s*(.*)$',make)[1].split())
+              users,servers=rule('MIG_UUHDRS'),rule('MIG_USHDRS')
+              entries={};static=[]
+              for stem in includes:
+                  header=stem+'.h'
+                  if (root/header).is_file():static.append(header);continue
+                  need((header in users) != (header in servers),'unclassified target '+header)
+                  defs=stem.removesuffix('_server')+'.defs'
+                  need((root/defs).is_file(),'missing defs '+defs)
+                  entries[header]={'defs':defs,'role':'server' if header in servers else 'user'}
+              need(static==['semaphore.h'] and len(entries)==16 and sum(x['role']=='server' for x in entries.values())==4,'header roles')
+              return entries
+
+          def preprocess(base,compiler):
+              includes=base/'osfmk';r=plan(base)
+              for h,meta in r.items():
+                  src=includes/'mach'/meta['defs']
+                  cmd=[*compiler,'-target','arm64-apple-macos26','-x','c','-E','-P','-nostdinc',*DEFINES,'-I',str(includes),str(src)]
+                  data=subprocess.check_output(cmd,timeout=30)
+                  normalized=data.replace(b'\r\n',b'\n')
+                  need(b'subsystem' in normalized and len(normalized)<(1<<20),'no subsystem: '+h)
+                  count=len(re.findall(rb'\b(?:routine|simpleroutine)\s+',normalized))
+                  need(count>0,'no declarations: '+h)
+                  meta.update(routines=count,preprocessed_sha256=sha(normalized))
+              return r
+
+          def mac_job(manifest,destination):
+              need(platform.system()=='Darwin' and platform.machine()=='arm64','requires Apple Silicon macOS runner')
+              os.environ['DEVELOPER_DIR']=XCODE
+              need(Path(XCODE).is_dir(),'the pinned Xcode is not available')
+              sdk={name:subprocess.check_output(['/usr/bin/xcrun','--sdk',name,'--show-sdk-version'],text=True,timeout=25).strip()
+                   for name in ['macosx','iphoneos']}
+              url='https://codeload.github.com/apple-oss-distributions/xnu/zip/'+REV
+              with urllib.request.urlopen(url,timeout=65) as res:
+                  need(res.geturl()==url,'unexpected source redirect');data=res.read((90<<20)+1)
+              need(len(data)<=90<<20,'archive size')
+              import tempfile
+              with tempfile.TemporaryDirectory() as temp:
+                  base=Path(temp);stage(data,manifest,base)
+                  inc=base/'osfmk';r=preprocess(base,['/usr/bin/xcrun','--sdk','macosx','clang'])
+                  destination.mkdir(parents=True,exist_ok=False)
+                  (destination/'mach').mkdir()
+                  for header,meta in r.items():
+                      out=destination/'mach'/header
+                      args=['/usr/bin/xcrun','--sdk','macosx','mig','-arch','arm64','-novouchers',*DEFINES,
+                            '-I'+str(inc),'-user','/dev/null','-server','/dev/null','-header']
+                      args+=['/dev/null','-sheader',str(out)] if meta['role']=='server' else [str(out)]
+                      subprocess.run([*args,str(inc/'mach'/meta['defs'])],cwd=base,check=True,timeout=40)
+                      need(out.is_file() and not out.is_symlink() and 100<out.stat().st_size<2<<20,'header output '+header)
+                      body=out.read_bytes()
+                      need(b'#include' in body and b'\x00' not in body,'invalid header')
+                      meta['header_sha256']=sha(body)
+                      print('generated',header,len(body))
+                  save(destination/'receipt.json',dict(revision=REV,inputs=manifest,headers=r,sdk_versions=sdk,
+                       kernel_built=False,device_access=False,scope='public XNU MIG export-header experiment only'))
+
+          mac_job(inputs, Path.cwd()/'mig-public')
+          PY
+      - name: Retain public headers and receipt for one day
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: xnu-mig-public
+          path: |
+            mig-public/mach/*.h
+            mig-public/receipt.json
+          retention-days: 1
+          if-no-files-found: error
