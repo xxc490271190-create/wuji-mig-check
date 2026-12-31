@@ -72,6 +72,103 @@ jobs:
                   meta.update(routines=count,preprocessed_sha256=sha(normalized))
               return r
 
+          import ast,struct
+
+          def fetch(url,limit):
+              with urllib.request.urlopen(url,timeout=50) as response:
+                  need(response.geturl()==url,'redirect')
+                  data=response.read(limit+1)
+              need(len(data)<=limit,'source length')
+              return data
+
+
+          def tree_id(d):
+              return sha(json.dumps({n:sha(b) for n,b in d.items()},sort_keys=True,separators=(',',':')).encode())
+
+
+          def arm_headers(headers,read=fetch):
+              uri='https://raw.githubusercontent.com/UniXNU/UniXNU/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/patches/xnu-12377/bcm2837-machine-config.patch'
+              raw=read(uri,32768)
+              need(sha(raw)=='aee609b3a399a34aecd1fdff8a96622ab520b531bc981a9bd8e1f45c458e3adf','machine declarations')
+              # Read just the three additive header fragments of the portable ARM profile.
+              lines=raw.splitlines(True)
+              for name,pos,lo,hi in [('osfmk/arm64/proc_reg.h',245,167,175),('pexpert/pexpert/arm64/board_config.h',306,231,241),
+                                     ('pexpert/pexpert/arm64/BCM2837.h',0,184,209)]:
+                  v=headers.get(name,b'').splitlines(True)
+                  need(all(x.startswith(b'+') for x in lines[lo:hi]),'header additions')
+                  v[pos:pos]=[x[1:] for x in lines[lo:hi]]
+                  headers[name]=b''.join(v)
+              need(tree_id(headers)=='cf9e07216987a4f65844fdecf1fe71eacae1670220f00b1bb96daedad0b5bd6e','machine header inventory')
+
+
+          UNITS='wuji_bt wuji_adsp_pas wuji_wifi_net wuji_wifi_stage2 wuji_ufs_block wuji_input_hw'.split()
+          DEPS={
+              'board':('K1ym/UniXNU-wuji-macos','d838ea1846632193955c012c1c8e812a838e2355','scripts/','7b042ad6e91fc8bde0bf64f2fc4b1ca865b57d9bc74bc735e7abdc59e0a75026'),
+              'wifi':('UniXNU/Ath12kWifi','61c3fac122ccfdc54c4adc70eae93c545918928c','include/','482219c13e97185cdd2122b9b72010ef7ac8f471574497b16acf4883334401d1'),
+              'bt':('UniXNU/QcaBluetooth','2e10ce0cb3282d24ba511dc3ac11b9d108ec2073','include/','01c25891aca7de08af26305d0f4ca9b6dace55ab901e5548f6c43623823a7943'),
+              'spi':('UniXNU/QcomGeniSpi','d73c35bae52f2404477c352239920ca5df8fba01','','176d42d284d1c70915492c76f12e20bc27eda832350af3e5d48d8286817a82e5'),
+              'storage/IOKit/storage':('apple-oss-distributions/IOStorageFamily','7edb88fbae296fb7c8ce2f64e115e116e566d51c','','1078972f4e0d3f187aedc6d56e833db8b80b590b7330ab7959999a61eb2ba0b9')}
+
+
+          def board_inputs(base,read=fetch):
+              recipe=None
+              for folder,(repo,rev,prefix,pin) in DEPS.items():
+                  raw=read('https://codeload.github.com/'+repo+'/zip/'+rev,8<<20)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      need(z.comment==rev.encode() and len(z.infolist())<2500,'unexpected public input')
+                      start=z.namelist()[0]
+                      need(start.endswith('/') and start.count('/')==1,'archive root')
+                      start+=prefix
+                      chosen={}
+                      for e in z.infolist():
+                          if not e.filename.startswith(start) or e.file_size>2<<20:continue
+                          name=e.filename[len(start):]
+                          if folder=='board':
+                              if name=='build-wuji-ath12k.py':recipe=z.read(e)
+                              if name not in [u+'.cpp' for u in UNITS] and not re.fullmatch(r'wuji_[A-Za-z0-9_]+[.]h',name) and name!='adreno840/platform/sm8750/Sm8750Scm.h':continue
+                          elif folder=='spi':
+                              if name!='GeniSpi.h':continue
+                          elif not re.fullmatch(r'[A-Za-z0-9_]+[.]h',name):continue
+                          need(name not in chosen and len(chosen)<80,'duplicate or oversized inventory')
+                          chosen[name]=z.read(e)
+                  need(tree_id(chosen)==pin,'input drift: '+folder)
+                  if folder=='wifi':
+                      need(sha(recipe)=='1a780116340d5bbfebbe1dc15362ecd8ca3b77e484e93379af54b3779cc76937','recipe')
+                      # Parse only the two string pairs in the public recipe; never run the recipe.
+                      abi=chosen['nw_abi.h'].decode()
+                      calls=[c for c in ast.walk(ast.parse(recipe)) if isinstance(c,ast.Call) and c.lineno in (961,1218)]
+                      need(len(calls)==2,'ABI change count')
+                      for c in sorted(calls,key=lambda c:c.lineno):
+                          need(isinstance(c.func,ast.Name) and c.func.id=='patch_once','unexpected call')
+                          old,new=[ast.literal_eval(a) for a in c.args[1:3]]
+                          need(abi.count(old)==1,'ABI input')
+                          abi=abi.replace(old,new,1)
+                      chosen['nw_abi.h']=abi.encode()
+                      need(sha(chosen['nw_abi.h'])=='3dbfa1e85e48c2cd70fa8d4a44852755547dfaa0413a8d0f91e75c22d72b036b','ABI output')
+                  for name,b in chosen.items():put(base/folder/name,b)
+
+
+          def board_compile(base,cxx,flags):
+              board_inputs(base)
+              sdk=Path(subprocess.check_output(['/usr/bin/xcrun','--sdk','iphoneos','--show-sdk-path'],text=True,timeout=25).strip())
+              put(base/'target.h','#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
+              extra=['-I'+str(base/d) for d in ['board','wifi','bt','spi','storage']]+['-idirafter',str(sdk/'usr/include'),'-Oz','-mgeneral-regs-only']
+              report={}
+              for u in UNITS:
+                  obj=base/(u+'.o');src=base/'board'/(u+'.cpp')
+                  storage=['-include',str(base/'target.h')] if u=='wuji_ufs_block' else []
+                  cmd=[a for a in cxx if a!='-fsyntax-only']+flags+extra+storage+['-c',str(src),'-o',str(obj)]
+                  q=subprocess.run(cmd,cwd=base,capture_output=True,timeout=45)
+                  errors=[s.replace(str(base)+'/','')[:240] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2]
+                  ok=q.returncode==0
+                  if ok:
+                      magic,cpu,sub,kind=struct.unpack_from('<4I',obj.read_bytes())
+                      need(magic==0xfeedfacf and cpu==0x100000c and sub&255==2 and kind==1,'not ARM64e MH_OBJECT')
+                  print('compile-only',u,ok,errors)
+                  report[u]=dict(compiled=ok,source=sha(src.read_bytes()),object_bytes=obj.stat().st_size if ok else 0,
+                                 object_sha256=sha(obj.read_bytes()) if ok else None,warnings=q.stderr.count(b'warning: '))
+              return report
+
           def header_preflight(data,base,mig,sdk):
               out=mig.parent/'iig-public'
               patch_url='https://raw.githubusercontent.com/UniXNU/UniXNU/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-darwin26-kpi.patch'
@@ -113,6 +210,7 @@ jobs:
                   need(h.is_file() and not h.is_symlink() and 100<h.stat().st_size<2<<20,'IIG output '+p.name)
                   generated[h.name]=sha(h.read_bytes());print('generated',h.name,flush=True)
               need(len(generated)==18,'missing IIG headers')
+              arm_headers(headers)
               for n,b in headers.items():
                   if n not in dk:put(root/n,b)
               resource=Path(subprocess.check_output(x+['clang','-print-resource-dir'],text=True,timeout=20).strip())/'include'
@@ -123,7 +221,8 @@ jobs:
                   q=subprocess.run(cxx+flags+['-'],input=('#include <'+n+'>\n').encode(),capture_output=True,timeout=30)
                   smoke[n]=q.returncode==0
                   print('syntax-only',n,smoke[n],[s.split('error: ')[-1][:150] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2])
-              save(out/'iig.json',dict(revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
+              report=board_compile(base,cxx,flags)
+              save(out/'iig.json',dict(public_board=report,board_profile=tree(headers),public_dependencies=DEPS,revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
 
           def mac_job(manifest,destination):
               need(platform.system()=='Darwin' and platform.machine()=='x86_64','requires Intel macOS runner')
