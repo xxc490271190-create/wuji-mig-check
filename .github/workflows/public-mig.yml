@@ -189,7 +189,11 @@ jobs:
                           name=b[strings+v:b.index(0,strings+v,strings+length)]
                           group=('weak' if desc&0x80 else 'strong') if tag&14 else 'needed'
                           symbols[group].add(sha(name))
-                  report[u].update(symbol_hashes={k:sorted(v) for k,v in symbols.items()},warning_categories=dict(categories))
+                  sites=[]
+                  for warning in warnings:
+                      m=re.search(r'([^/:]+):(\d+):\d+: warning: .+?\[(-W[^\]]+)\]$',warning)
+                      if m:sites.append([m[1],int(m[2]),m[3]])
+                  report[u].update(warning_sites=sites,symbol_hashes={k:sorted(v) for k,v in symbols.items()},warning_categories=dict(categories))
                   print('interface counts',u,{k:len(v) for k,v in symbols.items()},dict(categories))
               return report
 
@@ -220,7 +224,7 @@ jobs:
               for n,b in dk.items():put(root/n,b)
               x=['/usr/bin/xcrun','--sdk','macosx']
               sdkroot=subprocess.check_output(x+['--show-sdk-path'],text=True,timeout=20).strip()
-              cxx=x+['clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-fsyntax-only','-x','c++']
+              cxx=['/usr/bin/xcrun','--sdk','iphoneos','clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-fsyntax-only','-x','c++']
               builtins={}
               for op in ['types_compatible','type_signature','type_summary']:
                   test='#if !__has_builtin(__builtin_xnu_'+op+')\n#error unavailable\n#endif\n'
@@ -313,6 +317,7 @@ jobs:
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
           ok=(len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+              and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
           print('4 header checks and 6 public compile-only checks passed; no kernel link or hardware test.')
