@@ -516,10 +516,38 @@ jobs:
                       if len(registrations)!=1 or any(i not in registrations and not l.startswith(('.p2align','.align')) and not l.endswith(':') and l for i,l in items):return info
                       rows[labels[0]]='.globl '+init.decode()+'\n'+rows[labels[0]]
                       del rows[start:end]
-                      q=subprocess.run(tools+['clang','-target','arm64e-apple-ios27.0','-c','-x','assembler','-','-o',str(lateobj)],input=''.join(rows).encode(),capture_output=True,cwd=base,timeout=45)
+                      q=subprocess.run(tools+['clang','-target','arm64e-apple-ios27.0','-mkernel','-c','-x','assembler','-','-o',str(lateobj)],input=''.join(rows).encode(),capture_output=True,cwd=base,timeout=45)
                       print('Explicit C++ registration compile',q.returncode,errors(q))
                       if q.returncode:return info
                       late['mode']='apple-compiler-registration'
+                  def target_profile(path):
+                      magic,cpu,sub,kind=struct.unpack_from('<4I',path.read_bytes())
+                      return [hex(x) for x in (magic,cpu,sub,kind)]
+                  late['expected_target']=target_profile(hobj)
+                  late['candidate_target']=target_profile(lateobj)
+                  print('Registration type check',late['expected_target'],late['candidate_target'])
+                  if late['candidate_target']!=late['expected_target']:
+                      # Retain Clang's own module flags. Only switch the C++ initializer from one auto entry to one external definition.
+                      q=subprocess.run(cc+['-S','-emit-llvm',str(hsrc),'-o','-'],cwd=base,capture_output=True,timeout=70)
+                      if q.returncode:print('IR compile failed',errors(q));return info
+                      ir=q.stdout.decode().splitlines(True)
+                      target='@'+init.decode()[1:]+'('
+                      ctors=[i for i,l in enumerate(ir) if l.startswith('@llvm.global_ctors = ')]
+                      decls=[i for i,l in enumerate(ir) if l.startswith('define internal ') and target in l]
+                      print('IR constructor tables and definitions',len(ctors),len(decls))
+                      if len(ctors)!=1 or len(decls)!=1:return info
+                      line=ir[ctors[0]]
+                      if not ('[1 x ' in line and line.count(target[:-1])==1 and 'appending global' in line):return info
+                      ir[decls[0]]=ir[decls[0]].replace('define internal ','define ',1)
+                      del ir[ctors[0]]
+                      lateobj=base/'bridge_ir.o'
+                      q=subprocess.run(tools+['clang++','-target','arm64e-apple-ios27.0','-mkernel','-Oz','-mgeneral-regs-only','-c','-x','ir','-','-o',str(lateobj)],input=''.join(ir).encode(),cwd=base,capture_output=True,timeout=70)
+                      print('IR registration compile',q.returncode,errors(q))
+                      if q.returncode:return info
+                      late['mode']='clang-ir-registration'
+                  late['final_target']=target_profile(lateobj)
+                  print('Final registration target',late['final_target'])
+                  if late['expected_target']!=late['final_target']:return info
                   late['remaining_slots']=initializers(lateobj);ldefs,luses=inventory(lateobj)
                   late.update(object_sha256=sha(lateobj.read_bytes()),defined=sorted(ldefs),needed=sorted(luses),entry=trace(lateobj,{ik},True))
                   print('Single explicit initializer',late['mode'],late['remaining_slots'],ldefs==hd|{ik},luses==hu)
