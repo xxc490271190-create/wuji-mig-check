@@ -670,6 +670,67 @@ jobs:
                       print('Storage link',mode,len(ds),len(us),len(bindings),len(external),good);checks.append(good)
                   storage['passed']=all(checks) and storage['direct']['sha256']==storage['staged']['sha256']
                   print('Public storage linkage only; two external initializers remain',storage['passed'])
+                  if not storage['passed']:return info
+                  pair={'passed':False,'modules':{},'device_access':False,'executed':False}
+                  storage['classes']=pair
+                  pieces={}
+                  for repo,revision,selected in [('apple-oss-distributions/IOStorageFamily',DEPS['storage/IOKit/storage'][1],['IOBlockStorageDevice.cpp']),('UniXNU/RamBlock','847e7207056bd9d2b93543b43cc272fdf6ebf57d',['NativeRamBlock.cpp','DirectDisk.h','PersistOverlay.h','SeedDisk.h','SparseDisk.h'])]:
+                      raw=fetch('https://codeload.github.com/'+repo+'/zip/'+revision,8<<20)
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          need(z.comment==revision.encode() and len(z.infolist())<2500,'class archive')
+                          for item in selected:pieces[item]=z.read(z.namelist()[0]+item)
+                  need(tree_id(pieces)=='03f32ef4c255b3015d3856e4e0a303d8ae4d5d2b0db3688b41980affcca8c999','storage class sources')
+                  pair['source_set']=tree_id(pieces)
+                  for item,content in pieces.items():put(base/'classes'/item,content)
+                  models=[];pdefs=set(storage['direct']['defined']);puses=set(storage['direct']['needed'])
+                  for stem in ['IOBlockStorageDevice','NativeRamBlock']:
+                      name=stem+'.cpp';source=base/'classes'/name;orig=base/(stem+'.o');new=base/('init_'+stem+'.o')
+                      ctor='__GLOBAL__sub_I_'+name
+                      detail=dict(source=sha(pieces[name]));pair['modules'][stem]=detail
+                      q=subprocess.run(ufs_options+['-c',str(source),'-o',str(orig)],cwd=base,capture_output=True,timeout=65)
+                      print('Class compile',stem,q.returncode,errors(q))
+                      detail.update(compiled=q.returncode==0,errors=errors(q),warnings=q.stderr.count(b'warning: '))
+                      if q.returncode:return info
+                      detail['original']=spans(orig);detail['original_slots']=initializers(orig)
+                      q=subprocess.run(ufs_options+['-S',str(source),'-o','-'],cwd=base,capture_output=True,timeout=65)
+                      if q.returncode:return info
+                      asm=q.stdout.decode().splitlines(True)
+                      sections=[i for i,l in enumerate(asm) if l.strip().startswith('.section') and '__mod_init_func' in l]
+                      labels=[i for i,l in enumerate(asm) if l.strip().startswith(ctor+':')]
+                      if len(sections)!=1 or len(labels)!=1:return info
+                      start=sections[0];end=next((i for i in range(start+1,len(asm)) if asm[i].strip().startswith(('.section','.subsections_via_symbols','.no_dead_strip','.build_version','.linker_option','.zerofill','.globl','.private_extern','.text'))),len(asm))
+                      items=[(i,asm[i].strip().split('//')[0].strip()) for i in range(start+1,end) if asm[i].strip()]
+                      regs=[i for i,l in items if l.startswith(('.quad','.8byte')) and ctor in l]
+                      if len(regs)!=1 or any(i not in regs and not l.startswith(('.p2align','.align')) and not l.endswith(':') and l for i,l in items):return info
+                      asm[labels[0]]='.globl '+ctor+'\n'+asm[labels[0]]
+                      del asm[start:end]
+                      q=subprocess.run(tools+['clang','-target','arm64e-apple-ios27.0','-mkernel','-c','-x','assembler','-','-o',str(new)],input=''.join(asm).encode(),capture_output=True,cwd=base,timeout=50)
+                      print('Explicit storage C++ registration',q.returncode,errors(q))
+                      if q.returncode:return info
+                      d0,u0=inventory(orig);d1,u1=inventory(new)
+                      detail.update(explicit=spans(new),remaining=initializers(new),defined=sorted(d1),needed=sorted(u1),object_sha256=sha(new.read_bytes()))
+                      same=detail['original']['__TEXT,__text']==detail['explicit']['__TEXT,__text']
+                      print('Storage class recheck',stem,same,len(d1),len(u1),len(d1&pdefs))
+                      if not (same and d1==d0|{sha(ctor.encode())} and u1==u0 and not d1&pdefs and not detail['remaining'] and detail['original_slots']==[['__DATA','__mod_init_func',8]]):return info
+                      pdefs.update(d1);puses.update(u1);models.append(new)
+                  puses-=pdefs
+                  checks=[]
+                  for mode,parts in [('direct',plan+[robj]+models),('staged',[base/'storage_staged.o']+models)]:
+                      dest=base/('classes_'+mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(dest)]+list(map(str,parts)),cwd=base,capture_output=True,timeout=80)
+                      print('Storage classes link',mode,q.returncode,errors(q))
+                      if q.returncode:return info
+                      ds,us=inventory(dest);slots=initializers(dest);lost=puses-us;added=us-puses
+                      binds=trace(dest,todo|{ck,create,uf,ik},True)
+                      drops=[v for f in models for v in trace(f,lost)]
+                      labels={sha(('l_'+k+'.ptrauth').encode()):sha(('_'+k).encode()) for k in ['ml_static_mfree_prepare','native_ufs_store_mode','native_ufs_store_open','native_ufs_store_read','native_ufs_store_readv','native_ufs_store_write','native_ufs_store_write_cached','native_ufs_store_sync','native_ufs_store_gpt_check']}
+                      real={labels[k] for k in lost if k in labels};pre=[v for f in models for v in trace(f,real)];post=trace(dest,real)
+                      checked_aliases=(lost<=labels.keys() and len(drops)==len(lost) and {v['key'] for v in drops}==lost and all(v['refs']==0 and v['tag']==1 and v['flags']==64 and v['value']==v['section']==0 for v in drops) and real<=us and len(pre)==len(post)==len(real) and uses(pre)==uses(post) and set(uses(pre))==real and all(v['refs']>0 for v in pre+post))
+                      pair[mode]=dict(sha256=sha(dest.read_bytes()),size=dest.stat().st_size,defined=sorted(ds),needed=sorted(us),bindings=binds,removed=sorted(lost),added=sorted(added),weak_inputs=drops,before=pre,after=post,slots=slots)
+                      ok=(ds==pdefs and not added and checked_aliases and len(binds)==6 and {v['key'] for v in binds}==todo|{ck,create,uf,ik} and all(v['refs']>0 and v['tag']==15 for v in binds) and slots==ins['ArmCpu'])
+                      print('Class link totals',mode,len(ds),len(us),len(binds),len(lost),len(added),checked_aliases,ok);checks.append(ok)
+                  pair['passed']=all(checks) and pair['direct']['sha256']==pair['staged']['sha256']
+                  print('Public storage class linkage only',pair['passed'])
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -802,9 +863,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('inspection',{}).get('passed') and d['partial']['provider']['hid']['late'].get('storage',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider'].get('hid',{}).get('late',{}).get('inspection',{}).get('passed') and d['partial']['provider']['hid']['late'].get('storage',{}).get('passed') and d['partial']['provider']['hid']['late']['storage'].get('classes',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('late',{}).get('passed') and d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('macOS 62-byte touch report profile, 4 headers, 9 C++ and 25 C objects; explicit HID and UFS initialization linked, two storage dependencies remain; no target execution, no kernel link or hardware test.')
+          print('macOS 62-byte touch report profile, 4 headers, 11 C++ and 25 C objects; HID and three storage class initialization names linked; no target execution, no kernel link or hardware test.')
           PY
