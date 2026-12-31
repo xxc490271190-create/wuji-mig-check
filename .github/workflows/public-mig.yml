@@ -218,6 +218,7 @@ jobs:
                   need(z.comment==rev.encode() and len(z.infolist())<2500,'board archive')
                   selected={n:z.read(z.namelist()[0]+prefix+n) for n in names}
               need(len(selected)==24 and tree_id(selected)=='ff7da046c70e0498bf4bced996ad707788e2b23757255141a1461fb5dfd23bf1','C source drift')
+              buf_board=buf
               tools=['/usr/bin/xcrun','--sdk','iphoneos']
               files=[base/(u+'.o') for u in UNITS]
               stats={};c_sites={}
@@ -402,6 +403,69 @@ jobs:
                              and strong(irq) and counts(irq)==counts(before) and records(real,{gpu:{path.stem}},False) and real[0]['refs']==info['gpu'][0]['refs'])
                       checks.append(check);print('SPI inventory',mode,len(ds),len(us),check)
                   sp['passed']=len(checks)==2 and all(checks) and sp['direct']['output_sha256']==sp['staged']['output_sha256']
+                  if not sp['passed']:return info
+                  hr='e31e90a24c27ad6cbe981650d12a1a4124065b03'
+                  raw=fetch('https://codeload.github.com/apple-oss-distributions/IOHIDFamily/zip/'+hr,4<<20)
+                  headers={}
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      need(z.comment==hr.encode() and len(z.infolist())<3000,'HID revision')
+                      for member in z.infolist():
+                          rel=member.filename.removeprefix('IOHIDFamily-'+hr+'/')
+                          match=re.fullmatch(r'(IOHIDFamily|IOHIDSystem/IOKit/hidsystem)/([a-zA-Z0-9_.-]+[.]h)',rel)
+                          if not match:continue
+                          name=('hid/' if match[1]=='IOHIDFamily' else 'hidsystem/')+match[2]
+                          need(name not in headers and member.file_size<2<<20,'HID member')
+                          headers[name]=z.read(member)
+                  need(len(headers)==66 and tree_id(headers)=='7a98c6e1499b83b6bec7122b3334ea8641a75e2a30bb2c133bb0955fc2eb755f','HID headers')
+                  inc=base/'hid_include'
+                  for name,body in headers.items():put(inc/'IOKit'/name,body)
+                  repo,rev,prefix,_=DEPS['board']
+                  with zipfile.ZipFile(io.BytesIO(buf_board)) as z:
+                      body=z.read(z.namelist()[0]+prefix+'wuji_hid_input.cpp')
+                  need(sha(body)=='65e029a98e311996117c9785199b1eebdd04b1d4755933beadf1bf187c375fa9','HID source')
+                  hsrc=base/'board/wuji_hid_input.cpp';put(hsrc,body)
+                  hobj=base/'wuji_hid_input.o'
+                  mac=Path(subprocess.check_output(['/usr/bin/xcrun','--sdk','macosx','--show-sdk-path'],text=True,timeout=30).strip())
+                  kheaders=mac/'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+                  put(inc/'TargetConditionals.h',(mac/'usr/include/TargetConditionals.h').read_bytes())
+                  cc=tools+['clang++','-target','arm64e-apple-ios27.0','-std=gnu++2b','-mkernel','-ffreestanding','-fno-exceptions','-fno-rtti','-Oz','-mgeneral-regs-only','-Werror=incompatible-sysroot']
+                  cc+=['-I'+str(inc)]+flags+['-idirafter',str(kheaders),'-DWUJI_HID_USE_PUBLIC_IOHID=1','-DWUJI_MACOS27=1']
+                  hp=dict(source=sha(body),revision=hr,headers=tree_id(headers),compiled=False,api_checked=False,initializer_resolved=False,hardware=False)
+                  info['hid']=hp
+                  def errors(q):return [t.replace(str(base)+'/','')[:220] for t in q.stderr.decode('utf8','replace').splitlines() if 'error:' in t][:4]
+                  q=subprocess.run(cc+['-E','-dM',str(hsrc)],cwd=base,capture_output=True,timeout=60)
+                  hp['errors']=errors(q)
+                  if q.returncode:print('HID preprocess failed',hp['errors']);return info
+                  keys=set(formats['wuji_input_hw'])|{'WUJI_HID_USE_PUBLIC_IOHID'}
+                  hp['profile']={k:v for k,v in re.findall(r'(?m)^#define (WUJI_\w+) (\S+)$',q.stdout.decode()) if k in keys}
+                  need(hp['profile']==dict(formats['wuji_input_hw'],WUJI_HID_USE_PUBLIC_IOHID='1') and b'#define WUJI_HID_TOUCH_TIME_OFF ' not in q.stdout,'HID profile')
+                  q=subprocess.run(cc+['-c',str(hsrc),'-o',str(hobj)],cwd=base,capture_output=True,timeout=60)
+                  hp.update(compiled=q.returncode==0,errors=errors(q),warnings=q.stderr.count(b'warning: '))
+                  print('HID compile',q.returncode,hp['profile'],hp['errors'])
+                  if q.returncode:return info
+                  expect={sha(('_wuji_hid_'+n).encode()) for n in 'buttons_allocate dispatch_edge_hook get_edge_install get_edge_stats get_last_edge_px input_allocate input_get_diag input_send_buttons input_send_touch input_send_touch_ts input_is_macos_paired input_try_edge_install'.split()}
+                  init=b'__GLOBAL__sub_I_wuji_hid_input.cpp';ik=sha(init)
+                  hd,hu=inventory(hobj);bs=set(sp['direct']['defined']);bu=set(sp['direct']['needed'])
+                  localnames=subprocess.check_output(tools+['nm','-jU',str(hobj)],cwd=base,timeout=30).splitlines()
+                  consumer=trace(base/'wuji_input_hw.o',expect|{ik});provider=trace(hobj,expect,True)
+                  hp.update(object_sha256=sha(hobj.read_bytes()),defined=sorted(hd),needed=sorted(hu),consumer=consumer,provider=provider,init_local=init in localnames and ik not in hd,init_exported=ik in hd)
+                  print('HID input names',len(expect&bu&hd),len(hd),len(hu),'initializer local/exported',hp['init_local'],hp['init_exported'])
+                  checks=[len(consumer)==13 and {v['key'] for v in consumer}==expect|{ik} and all(v['refs']>0 for v in consumer),expect<=hd&bu,not hd&bs,ik in bu]
+                  for mode,parts in [('direct',files+[obj,dev,hobj]),('staged',[base/'spi_staged.o',hobj])]:
+                      path=base/('hid_'+mode+'.o')
+                      q=subprocess.run(args[:args.index('-o')+1]+[str(path)]+[str(f) for f in parts],cwd=base,capture_output=True,timeout=80)
+                      print('HID link',mode,q.returncode,errors(q))
+                      if q.returncode:return info
+                      data=path.read_bytes();m,c,sub,t=struct.unpack_from('<4I',data)
+                      need((m,c,sub,t)==(0xfeedfacf,0x100000c,0xc0000002,1),'HID target')
+                      ds,us=inventory(path);found=trace(path,expect,True)
+                      removed=(bu|hu)-ds-us;added=us-((bu|hu)-ds)
+                      hp[mode]=dict(sha256=sha(data),size=len(data),subtype=sub,defined=sorted(ds),needed=sorted(us),api=found,removed=sorted(removed),added=sorted(added),init_pending=ik in us)
+                      print('HID object inventory',mode,len(ds),len(us),len(removed),len(added),'initializer pending',ik in us)
+                      checks.append(ds==bs|hd and not added and not removed and len(found)==12 and {v['key'] for v in found}==expect and not expect&us and all(v['tag']==15 and not v['flags']&0xc0 and v['refs']>=uses(consumer)[v['key']] for v in found))
+                  hp['initializer_resolved']=ik in hd and all(not hp[k]['init_pending'] for k in ['direct','staged'])
+                  hp['api_checked']=all(checks) and hp['direct']['sha256']==hp['staged']['sha256']
+                  print('HID API link and separate initializer result',hp['api_checked'],hp['initializer_resolved'])
                   return info
               provider=provider_check()
               return dict(provider=provider,units=stats,inputs=len(files),output_bytes=len(merged),output_sha256=sha(merged),cpu_subtype=s,
@@ -534,9 +598,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['provider'].get('hid',{}).get('api_checked') and d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('macOS 62-byte touch report profile, 4 headers, 7 C++ and 25 C objects; verified ArmCpu and GeniSpi relocatable links only, no kernel link or hardware test.')
+          print('macOS 62-byte touch report profile, 4 headers, 8 C++ and 25 C objects; HID API subset only, initializer is reported separately, no kernel link or hardware test.')
           PY
