@@ -148,6 +148,17 @@ jobs:
                   for name,b in chosen.items():put(base/folder/name,b)
 
 
+          def mac_touch(cmd,unit):
+              args=cmd[:cmd.index('-c')]+['-DWUJI_MACOS27=1']
+              src=cmd[cmd.index('-c')+1]
+              raw=subprocess.check_output(args+['-E','-dM',src],timeout=45)
+              keys={'WUJI_MACOS27':'1','WUJI_TOUCH_MAX_CONTACTS':'10U','WUJI_HID_TOUCH_SLOT_LEN':'6U','WUJI_HID_TOUCH_CNT_OFF':'61U','WUJI_HID_TOUCH_RPT_LEN':'62U','WUJI_HID_BUTTON_RPT_LEN':'2U'}
+              actually={k:v for k,v in re.findall(r'(?m)^#define (WUJI_\w+) (\S+)$',raw.decode()) if k in keys}
+              need(actually==keys and b'#define WUJI_HID_TOUCH_TIME_OFF ' not in raw,'macOS report format')
+              formats[unit]=actually
+              print('macOS touch profile',unit,actually)
+              return args+cmd[cmd.index('-c'):]
+          formats={}
           def board_compile(base,cxx,flags):
               board_inputs(base)
               sdk=Path(subprocess.check_output(['/usr/bin/xcrun','--sdk','iphoneos','--show-sdk-path'],text=True,timeout=25).strip())
@@ -158,6 +169,7 @@ jobs:
                   obj=base/(u+'.o');src=base/'board'/(u+'.cpp')
                   storage=['-include',str(base/'target.h')] if u=='wuji_ufs_block' else []
                   cmd=[a for a in cxx if a!='-fsyntax-only']+flags+extra+storage+['-c',str(src),'-o',str(obj)]
+                  if u=='wuji_input_hw':cmd=mac_touch(cmd,u)
                   q=subprocess.run(cmd,cwd=base,capture_output=True,timeout=45)
                   errors=[s.replace(str(base)+'/','')[:240] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2]
                   ok=q.returncode==0
@@ -214,6 +226,7 @@ jobs:
                   obj=base/(src.stem+'.o')
                   cmd=tools+['clang','-target','arm64e-apple-ios27.0','-std=gnu11','-mkernel','-ffreestanding','-Oz','-mgeneral-regs-only','-fno-stack-protector','-Werror=implicit-function-declaration','-Werror=incompatible-sysroot']
                   cmd+=[a for a in flags if a!='-fsized-deallocation']+['-c',str(src),'-o',str(obj)]
+                  if n=='wuji_goodix_proto.c':cmd=mac_touch(cmd,n)
                   q=subprocess.run(cmd,cwd=base,capture_output=True,timeout=45)
                   if q.returncode:print(n,q.stderr.decode('utf8','replace')[-800:])
                   need(q.returncode==0,'C unit '+n)
@@ -451,6 +464,10 @@ jobs:
                   print('syntax-only',n,smoke[n],[s.split('error: ')[-1][:150] for s in q.stderr.decode('utf8','replace').splitlines() if 'error: ' in s][:2])
               report=board_compile(base,cxx,flags)
               partial=partial_check(base,flags,report)
+              need(set(formats)=={'wuji_input_hw','wuji_goodix_proto.c'},'touch profiles')
+              paired={sha(b'_wuji_hid_input_is_macos_paired'),sha(b'_wuji_hid_input_try_edge_install')}
+              partial['macos_touch']=dict(formats=formats,paired_refs=sorted(paired),
+                  checked=paired<=set(report['wuji_input_hw']['symbol_hashes']['needed']) and paired<=set(partial['provider']['spi']['direct']['needed']))
               save(out/'iig.json',dict(partial=partial,public_board=report,board_profile=tree(headers),public_dependencies=DEPS,revision=REV,definitions=tree(dk),patch=sha(patch),headers=generated,builtins=builtins,syntax_only=smoke,sdk=sdk,kernel_built=False,device_access=False))
 
           def mac_job(manifest,destination):
@@ -517,9 +534,9 @@ jobs:
           import json,pathlib
           d=json.loads(pathlib.Path('iig-public/iig.json').read_bytes())
           rows=d['public_board']
-          ok=(d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
+          ok=(d['partial']['macos_touch']['checked'] and d['partial']['provider']['passed'] and d['partial']['provider'].get('spi',{}).get('passed') and d['partial']['consistent'] and d['partial']['inputs']==30 and len(rows)==6 and all(r['compiled'] and r['object_bytes']>0 and r['symbol_hashes']['strong'] for r in rows.values())
               and all('-Wincompatible-sysroot' not in r['warning_categories'] for r in rows.values())
               and len(d['syntax_only'])==4 and all(d['syntax_only'].values()) and all(d['builtins'].values()))
           if not ok:raise SystemExit('Interface check incomplete. See the per-unit diagnostics.')
-          print('4 headers, 7 C++ and 25 C objects; verified ArmCpu and GeniSpi relocatable links only, no kernel link or hardware test.')
+          print('macOS 62-byte touch report profile, 4 headers, 7 C++ and 25 C objects; verified ArmCpu and GeniSpi relocatable links only, no kernel link or hardware test.')
           PY
